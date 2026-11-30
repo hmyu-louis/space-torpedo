@@ -10,7 +10,7 @@ export function moduleOnline(warship, id) {
   return warship.targetDurability[id] !== 0 && !(warship.moduleSuppression[id] > 0);
 }
 
-export function isEmsModule(ship, target) {
+export function isEmiModule(ship, target) {
   return Boolean(target.system || target.id === 'stern-drive' || ship.sensorTargets?.includes(target.id) ||
     target.id === ship.bayShutter?.targetId || target.id === ship.interceptorLaunch?.targetId);
 }

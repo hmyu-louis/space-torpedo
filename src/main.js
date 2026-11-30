@@ -1,7 +1,7 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { MAX_AMBIENT_DRIFT_SPEED, traceDebris } from './debris.js';
 import { FIXED_STEP, MISSIONS, SCOUT, abandonFlight, ambushRecordCraft, blastDistance, blastHullDamage,
-  createAmbushRun, createSchoolFlight, emsDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
+  createAmbushRun, createSchoolFlight, emiDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
 import { FLIGHT_SCHOOL, SCHOOL_DRILL_COUNT, advanceSchoolDrill, createSchoolDrill,
   practiceDroneLead, schoolAdvice, schoolProgress } from './flight-school.js';
 import { closingSpeed, interceptTime } from './guidance.js';
@@ -11,7 +11,6 @@ import { createRadar } from './radar.js';
 import { createScene } from './scene.js';
 import { isActiveWarship, moduleOnline } from './ships.js';
 import { SMOKE_DURATION, smokeObscures } from './smoke.js';
-import { distanceToEscape } from './wreck-zone.js';
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId('scene-canvas');
@@ -289,9 +288,10 @@ function startGame(scene) {
     shield: byId('flight-shield'),
     smoke: byId('flight-smoke'),
     mines: byId('flight-mines'),
+    latch: byId('flight-latch'),
     radarMines: byId('radar-mine-name'),
-    systemsSuppressed: byId('flight-ems-systems'),
-    guardsSuppressed: byId('flight-ems-guards'),
+    systemsSuppressed: byId('flight-emi-systems'),
+    guardsSuppressed: byId('flight-emi-guards'),
     ambushProgress: byId('flight-ambush-progress'),
     escape: byId('flight-escape'),
     signature: byId('flight-signature'),
@@ -338,7 +338,7 @@ function startGame(scene) {
     screens.garage.dataset.craft = craft;
     setText(byId('mission-title'), mission.title);
     setText(byId('mission-tag'), mission.tag);
-    const shieldPlan = 'Overload the shield, use EMS, or strike while the ship is firing.';
+    const shieldPlan = 'Overload the shield, use EMI, or strike while the ship is firing.';
     const escapeObjective = school ? 'Complete five flight and gunnery drills.'
       : mission.formation ? 'Intercept the fleet before it completes the crossing.'
       : `Intercept the ${ship.name} before it completes the crossing.`;
@@ -369,18 +369,19 @@ function startGame(scene) {
       const { shield } = preview;
       const status = [previous.mission.formation
         ? formationStatus(previous) : `${Math.floor(previous.scoutDamage)}% ship damage`];
-      status.push(`${preview.name} · ${Math.ceil(distanceToEscape(preview.scout.position, preview.scout.withdrawalDirection)).toLocaleString()} u to exit`);
+      status.push(`${preview.name} · ${Math.ceil(preview.scout.position.distanceTo(preview.scout.crossingExit)).toLocaleString()} u to far-side exit`);
       if (shield?.disabled) status.push('shield generator disabled');
       else if (shield) {
-        const generatorEms = preview.moduleSuppression['shield-generator'];
-        if (generatorEms > 0) status.push(`shield generator EMS ${generatorEms.toFixed(1)} s paused`);
+        const generatorEmi = preview.moduleSuppression['shield-generator'];
+        if (generatorEmi > 0) status.push(`shield generator EMI ${generatorEmi.toFixed(1)} s paused`);
         else if (shield.overloadRemaining > 0) status.push(`shield recovery ${shield.overloadRemaining.toFixed(1)} s paused`);
-        else if (shield.suppressed > 1e-8) status.push(`shield EMS ${shield.suppressed.toFixed(1)} s paused`);
+        else if (shield.suppressed > 1e-8) status.push(`shield EMI ${shield.suppressed.toFixed(1)} s paused`);
         else status.push(`shield charge ${shieldChargeLabel(shield)}`);
       }
       for (const warship of previous.warships) {
         const outages = isActiveWarship(warship) && systemSuppressionLabel(warship);
         if (outages) status.push(`${warship.name} · ${outages} paused`);
+        if (warship.latch?.remaining > 0) status.push(`${warship.name} · Latch ${latchBurnLabel(warship.latch)} paused`);
       }
       const interceptorOutages = interceptorSuppressionLabel(previous.interceptors);
       if (interceptorOutages) status.push(`${interceptorOutages} paused`);
@@ -478,6 +479,7 @@ function startGame(scene) {
     hud.defense.hidden = Boolean(flight.school);
     hud.weaponPanel.hidden = false;
     hud.escape.hidden = Boolean(flight.school);
+    hud.latch.hidden = true;
     hud.signature.hidden = Boolean(flight.school || flight.capital);
     setText(byId('flight-nav-label'), flight.school ? 'Training range' : 'Ambush');
     setText(byId('pause-refit'), flight.school ? 'Restart current drill' : 'End this launch');
@@ -609,8 +611,12 @@ function startGame(scene) {
 
   function escapeMessage(warship) {
     return warship.escaped === 'diverted'
-      ? `${warship.name} escaped after abandoning the crossing.`
+      ? `${warship.name} left the wreck zone away from the far-side exit.`
       : `${warship.name} completed the crossing.`;
+  }
+
+  function latchBurnLabel({ remaining }) {
+    return `${Math.max(.1, remaining).toFixed(1)} s`;
   }
 
   function trackWarship(warship) {
@@ -656,14 +662,21 @@ function startGame(scene) {
       'ship-beam': `The ${name}’s laser fire depleted your hull integrity. Change your drift during the lock warning.`,
       'bow-beam': `The Battleship’s bow beam destroyed your ${craftName}. Strafe during the fixed-line warning or take cover behind wreckage.`,
       'point-defense': `The ${name}’s close defense caught you. Change course at the warning or make a faster pass.`,
-      shield: `The ${name}’s shield absorbed the strike. Use EMS, overload the shield, or strike while it is open.`,
+      shield: `The ${name}’s shield absorbed the strike. Use EMI, overload the shield, or strike while it is open.`,
       'shield-overload': `The blast overloaded the ${name}’s shield for 30 seconds of flight.${timerHint}`,
-      'ems-shield': `EMS shut down the ${name}’s shield for 30 seconds of flight.`,
-      'ems-blocked': 'The shield blocked the EMS pulse. Hit the shield directly to shut it down.',
-      'ems-miss': 'The EMS pulse reached no exposed systems.',
+      'emi-shield': `EMI shut down the ${name}’s shield for 30 seconds of flight.`,
+      'emi-blocked': 'The shield blocked the EMI pulse. Hit the shield directly to shut it down.',
+      'emi-miss': 'The EMI pulse reached no exposed systems.',
       smoke: result.smokeCloud && `${result.smokeTrigger === 'manual' ? 'Manual release' : result.smokeTrigger === 'shield' ? 'Shield impact' : 'Enemy fire'} deployed a ${result.smokeCloud.radius} u cloud for ${SMOKE_DURATION} seconds of flight.${timerHint}`,
       'mine-deployed': `${MINES_PER_FIELD} mines deployed. They arm after ${MINE_ARM_TIME} seconds of flight and detonate by ${MINE_LIFETIME} seconds.${timerHint}`,
       'mine-strike': `A mine blast destroyed the ${name}.`,
+      latch: ({
+        attached: `Latch is lodged in the ${name}. Its ${result.warship.latch ? latchBurnLabel(result.warship.latch) : ''} burn resumes on your next launch.`,
+        occupied: `The hit damaged the ${name}. The first Latch resumes on your next launch.`,
+        spent: `Latch hit the ${name} with an empty tank.`,
+        glanced: `Latch glanced off the ${name}. Aim nose-first into exposed hull.`,
+        destroyed: `The impact destroyed the ${name}.`,
+      })[result.latchStatus],
       recalled: 'This launch ended. Any damage dealt to the ship carries forward.',
       boundary: `You left the flight area. Use the radar to turn back toward the ${name}.`,
       escaped: escapeMessage(result.warship),
@@ -689,16 +702,16 @@ function startGame(scene) {
         if (modules.length === 1) return `the ${modules[0].toLowerCase()} on ${ship}`;
         return `${modules.length} systems on ${ship}`;
       });
-      const message = `EMS disabled ${affected.join(' and ')} for 30 seconds of flight.`;
+      const message = `EMI disabled ${affected.join(' and ')} for 30 seconds of flight.`;
       copy = copy ? `${copy} ${message}` : message;
     }
     if (interceptorCount) {
       const blueOnly = result.suppressedInterceptors.every((entry) => entry.guardShip);
       const group = blueOnly ? 'blue guard' : 'interceptor';
-      const message = `EMS disabled the beams on ${interceptorCount} ${group}${interceptorCount === 1 ? '' : 's'} for 30 seconds of flight.`;
+      const message = `EMI disabled the beams on ${interceptorCount} ${group}${interceptorCount === 1 ? '' : 's'} for 30 seconds of flight.`;
       copy = copy ? `${copy} ${message}` : message;
     }
-    if (interceptorCount || result.suppressedSystems?.length || result.kind === 'ems-shield') copy += timerHint;
+    if (interceptorCount || result.suppressedSystems?.length || result.kind === 'emi-shield') copy += timerHint;
 
     const resultTitles = { target: 'Weak point damaged', hull: 'Hull breached', 'interceptor-collision': 'Interceptor collision',
       'interceptor-beam': 'Interceptor beam hit', fuel: 'Out of fuel',
@@ -706,11 +719,13 @@ function startGame(scene) {
       'bow-beam': 'Bow beam hit',
       'ship-flak': 'Flak hit', boundary: 'Left flight area', debris: 'Wreckage collision', 'debris-strike': 'Wreckage strike',
       'point-defense': 'Close defense hit', shield: 'Shield blocked', 'shield-overload': 'Shield overloaded',
-      'ems-shield': 'Shield suppressed', 'ems-systems': 'Systems disabled', 'ems-guards': 'Guard beams disabled',
-      'ems-interceptors': 'Interceptor beams disabled', 'ems-blocked': 'EMS pulse blocked',
-      'ems-miss': 'EMS pulse missed', recalled: 'Launch ended',
+      'emi-shield': 'Shield suppressed', 'emi-systems': 'Systems disabled', 'emi-guards': 'Guard beams disabled',
+      'emi-interceptors': 'Interceptor beams disabled', 'emi-blocked': 'EMI pulse blocked',
+      'emi-miss': 'EMI pulse missed', recalled: 'Launch ended',
       smoke: 'Smoke deployed',
       'mine-deployed': 'Minefield deployed', 'mine-strike': 'Mine strike',
+      latch: ({ attached: 'Latch attached', occupied: 'Latch already burning', spent: 'Latch out of fuel',
+        glanced: 'Glancing impact', destroyed: 'Hull breached' })[result.latchStatus],
       detonation: result.launchDamage ? 'Warhead detonated' : 'Blast ended' };
     const formation = Boolean(flight.mission.formation);
     const clearTitle = flight.mission.clearTitle ?? `${name} destroyed`;
@@ -919,7 +934,7 @@ function startGame(scene) {
             : (lockingShip.ship.heavyCannons ? 'deck cannons' : 'cannon');
       alert = `${lockingShip.name} ${battery} locking`;
     }
-    else if (shield?.active && trackedWarship.emsHoldRemaining > 0) alert = 'Holding fire · EMS threat';
+    else if (shield?.active && trackedWarship.emiHoldRemaining > 0) alert = 'Holding fire · EMI threat';
     else if (flight.time - flight.lastDebrisBumpAt < 1.1) alert = 'Wreckage bump';
     else if (trackedWarship.scout.detectedPlayer) alert = `${name} tracking`;
     hud.defense.dataset.alert = alert ? 'active' : 'idle';
@@ -927,12 +942,12 @@ function startGame(scene) {
     const bowDefense = bowShip?.bowDefense;
     const bowTarget = bowShip?.ship.bowBeam?.targetId;
     const bowDisabled = bowDefense && bowShip.targetDurability[bowTarget] === 0;
-    const bowEms = bowTarget ? bowShip.moduleSuppression[bowTarget] : 0;
-    hud.bowBeam.hidden = !bowDefense || (!bowDisabled && !bowEms && bowDefense.phase === 'idle' && bowDefense.timer <= 0);
+    const bowEmi = bowTarget ? bowShip.moduleSuppression[bowTarget] : 0;
+    hud.bowBeam.hidden = !bowDefense || (!bowDisabled && !bowEmi && bowDefense.phase === 'idle' && bowDefense.timer <= 0);
     if (!hud.bowBeam.hidden) {
       const { phase, timer } = bowDefense;
       hud.bowBeam.dataset.phase = phase;
-      setText(hud.bowBeam, bowDisabled ? 'Bow beam disabled' : bowEms > 0 ? `Bow emitter EMS · ${bowEms.toFixed(1)} s`
+      setText(hud.bowBeam, bowDisabled ? 'Bow beam disabled' : bowEmi > 0 ? `Bow emitter EMI · ${bowEmi.toFixed(1)} s`
         : phase === 'burst' ? 'Bow beam firing'
           : phase === 'tracking' ? `Bow beam charging · ${(timer + bowShip.ship.bowBeam.lockTime).toFixed(1)} s`
             : phase === 'locked' ? `Bow beam locked · ${timer.toFixed(1)} s` : `Bow beam cooling · ${timer.toFixed(1)} s`);
@@ -941,11 +956,11 @@ function startGame(scene) {
     if (shield) {
       const charge = `Shield ${shieldChargeLabel(shield)}`;
       hud.shield.dataset.state = shield.active ? 'up' : shield.overloadRemaining > 0 ? 'overloaded' : 'down';
-      const generatorEms = moduleSuppression['shield-generator'];
+      const generatorEmi = moduleSuppression['shield-generator'];
       setText(hud.shield, shield.disabled ? `${charge} · generator disabled`
-        : generatorEms > 0 ? `${charge} · generator EMS ${generatorEms.toFixed(1)} s`
+        : generatorEmi > 0 ? `${charge} · generator EMI ${generatorEmi.toFixed(1)} s`
         : shield.overloadRemaining > 0 ? `${charge} · overload recovery ${shield.overloadRemaining.toFixed(1)} s`
-          : shield.suppressed > 1e-8 ? `${charge} · EMS ${shield.suppressed.toFixed(1)} s`
+          : shield.suppressed > 1e-8 ? `${charge} · EMI ${shield.suppressed.toFixed(1)} s`
             : shield.active ? (shield.smokeDrain > 0 ? `${charge} · smoke draining` : charge) : `${charge} · open for enemy fire`);
     }
     const smoke = smokeTimerLabel(flight.smoke);
@@ -966,8 +981,8 @@ function startGame(scene) {
     if (!hud.bay.hidden) {
       hud.bay.dataset.state = bayShutter.closed ? 'closed' : 'open';
       const transition = bayShutter.closed ? 'opens' : 'closes';
-      const shutterEms = moduleSuppression[ship.bayShutter.targetId];
-      setText(hud.bay, shutterEms > 0 ? `Upper bay shutter EMS · ${shutterEms.toFixed(1)} s`
+      const shutterEmi = moduleSuppression[ship.bayShutter.targetId];
+      setText(hud.bay, shutterEmi > 0 ? `Upper bay shutter EMI · ${shutterEmi.toFixed(1)} s`
         : `Upper bay ${hud.bay.dataset.state} · ${transition} in ${bayShutter.remaining.toFixed(1)} s`);
     }
     updateInterceptorThreat(alpha);
@@ -1018,7 +1033,7 @@ function startGame(scene) {
       marker.classList.toggle('is-obscured', contact.obscured || obstructed || Boolean(traceDebris(flight.debris, scene.cameraPosition, interceptorPoint)));
       const name = compact ? interceptor.id : interceptorName(interceptor);
       const armor = flight.gunner ? ` · ${Math.ceil(interceptor.integrity * 10) / 10}/2` : '';
-      const attack = interceptor.beamSuppression > 0 ? ` · EMS ${Math.ceil(interceptor.beamSuppression)} s`
+      const attack = interceptor.beamSuppression > 0 ? ` · EMI ${Math.ceil(interceptor.beamSuppression)} s`
         : interceptor.beam?.pointDefense ? ' · PD' : interceptor.beam ? ' · Beam' : '';
       setText(label, contact.obscured ? `${name} · Last known` : `${name}${armor}${attack} · ${Math.ceil(entry.distance)} u`);
       positionMarker(marker, scene.project(interceptorPoint), true, entry);
@@ -1036,7 +1051,7 @@ function startGame(scene) {
     activeInterceptorMarkers.sort((a, b) => b.priority - a.priority || a.distance - b.distance);
     const threat = activeInterceptorMarkers.find((entry) => !entry.obscured)?.interceptor;
     const launchIn = carrier?.scout.detectedPlayer && isActiveWarship(carrier) && moduleOnline(carrier, carrier.ship.interceptorLaunch.targetId) &&
-      carrier.emsHoldRemaining <= 0 && vacantScreenSlot(interceptors, carrier) !== -1 ? squadron.nextLaunch : null;
+      carrier.emiHoldRemaining <= 0 && vacantScreenSlot(interceptors, carrier) !== -1 ? squadron.nextLaunch : null;
     const squadronDown = squadron && squadron.nextLaunch === null && !interceptors.length;
     hud.threat.hidden = !threat && launchIn === null && !squadronDown;
     if (launchIn !== null && (!threat || !threatPriority[threat.phase])) {
@@ -1232,7 +1247,7 @@ function startGame(scene) {
       return;
     }
     const firingRcs = scout.rcsForce.lengthSq() > .02 || scout.rcsTorque.lengthSq() > .02;
-    const maneuver = scout.withdrawalDirection ? 'withdrawing' : scout.boosting ? 'boosting' : firingRcs ? 'using RCS' : '';
+    const maneuver = scout.boosting ? 'boosting' : firingRcs ? 'using RCS' : '';
     const action = scout.detectedIncomingFire ? `detected your rounds${maneuver ? ` · ${maneuver}` : ''}` : maneuver;
     hud.scoutAction.hidden = !scout.obscuredBySmoke && !action && !scout.coveredByDebris;
     setText(hud.scoutAction, scout.obscuredBySmoke ? `Smoke cover · Hidden from ${name}` : scout.coveredByDebris
@@ -1283,8 +1298,9 @@ function startGame(scene) {
       const shieldGap = shield?.active ? Math.abs(renderPosition.distanceTo(scoutPosition) - shield.radius) : Infinity;
       hud.weapon.dataset.state = 'ready';
       setText(hud.weapon, !obscured && shieldGap <= warhead.radius ? 'Shield in smoke range' : `Ready · ${warhead.radius} u radius`);
-    } else if (warhead.id === 'armor-piercing') {
-      const inside = !obscured && shield?.active && renderPosition.distanceToSquared(scoutPosition) < shield.radius ** 2;
+    } else if (warhead.doubleBoostDuration) {
+      const inside = warhead.id !== 'latch' && !obscured && shield?.active &&
+        renderPosition.distanceToSquared(scoutPosition) < shield.radius ** 2;
       const shieldStatus = inside ? ' · Inside shield' : !obscured && shield?.active ? ' · Shield up' : '';
       hud.weapon.dataset.state = flight.armed ? 'ready' : 'cooling';
       setText(hud.weapon, `${flight.armed ? 'Armed' : 'Safe'}${shieldStatus}`);
@@ -1292,8 +1308,8 @@ function startGame(scene) {
       hud.weapon.dataset.state = 'ready';
       setText(hud.weapon, `Ready · ${warhead.radius} u radius`);
     } else {
-      const ems = warhead.id === 'ems';
-      const distance = ems ? emsDistance(renderPosition, scoutPosition, scoutOrientation, trackedWarship)
+      const emi = warhead.id === 'emi';
+      const distance = emi ? emiDistance(renderPosition, scoutPosition, scoutOrientation, trackedWarship)
         : blastDistance(renderPosition, scoutPosition, scoutOrientation, ship, bayShutter?.closed);
       const inRange = distance <= warhead.radius;
       const shieldGap = shield?.active ? renderPosition.distanceTo(scoutPosition) - shield.radius : Infinity;
@@ -1301,7 +1317,7 @@ function startGame(scene) {
       const blocked = shield?.active && !inside;
       const shieldInBlastRange = warhead.shieldDamage && blocked && shieldGap <= warhead.radius;
       hud.weapon.dataset.state = (!blocked && inRange) || shieldInBlastRange ? 'ready' : 'cooling';
-      if (ems) setText(hud.weapon, blocked ? 'Impact the shield' : inRange ? 'System in pulse range' : `Pulse range ${warhead.radius} u`);
+      if (emi) setText(hud.weapon, blocked ? 'Impact the shield' : inRange ? 'System in pulse range' : `Pulse range ${warhead.radius} u`);
       else setText(hud.weapon, blocked ? (shieldInBlastRange ? 'Shield in blast range' : 'Shield up')
         : inRange ? `Hull estimate ${blastHullDamage(warhead, distance, ship)}%` : `Blast range ${warhead.radius} u`);
     }
@@ -1433,25 +1449,28 @@ function startGame(scene) {
       setText(hud.signature, tracked ? 'Enemy tracking your torpedo' : flight.torpedoSignature === 'silent'
         ? 'Silent drift · Detectable within 3,000 u' : 'Signature exposed');
     }
-    const exitLabel = scout.withdrawalDirection ? 'Diverting' : 'Crossing';
-    const escape = contact.known ? Math.ceil(distanceToEscape(scoutPosition, scout.withdrawalDirection)) : null;
+    const escape = contact.known ? Math.ceil(scoutPosition.distanceTo(scout.crossingExit)) : null;
     hud.escape.dataset.state = escape !== null && escape < 1000 ? 'near' : 'clear';
     setText(hud.escape, escape === null ? 'Escape distance obscured'
-      : `${exitLabel} · ${escape.toLocaleString()} u to exit${contact.obscured ? ' · Last known' : ''}`);
+      : `Crossing · ${escape.toLocaleString()} u to far-side exit${contact.obscured ? ' · Last known' : ''}`);
+    const attachedLatch = trackedWarship.latch;
+    hud.latch.hidden = !(attachedLatch?.remaining > 0);
+    if (!hud.latch.hidden) setText(hud.latch, `Latch burning · ${latchBurnLabel(attachedLatch)} left`);
     const rotationHint = flight.capital ? (mouseStatus === 'locked' ? 'WASD/QE steer · Mouse aim' : 'WASD/QE steer · Drag to aim')
       : mouseStatus === 'locked' ? 'Mouse rotate' : 'WASD/QE rotate';
-    const armorPiercing = flight.warhead?.id === 'armor-piercing';
-    const ems = flight.warhead?.id === 'ems';
+    const piercing = Boolean(flight.warhead?.doubleBoostDuration);
+    const latch = flight.warhead?.id === 'latch';
+    const emi = flight.warhead?.id === 'emi';
     const smoke = flight.warhead?.id === 'smoke';
     const mine = flight.warhead?.id === 'mine';
     const sortieTime = flight.time - flight.launchStartTime;
     const hasDoubleBoost = flight.doubleBoostRemaining > 0;
-    if (armorPiercing) {
+    if (piercing) {
       hud.doubleBoost.dataset.state = hasDoubleBoost ? 'ready' : 'spent';
       setText(hud.doubleBoost, hasDoubleBoost ? `2× boost · ${Math.max(.1, flight.doubleBoostRemaining).toFixed(1)} s` : '2× boost spent');
     }
-    const actionHint = flight.capital ? 'bow beam · F heavy volley · Tab switch bridge' : armorPiercing ? '2× boost'
-      : flight.gunner ? 'fire' : ems ? 'pulse' : smoke ? 'deploy smoke' : mine ? 'deploy mines' : 'warhead';
+    const actionHint = flight.capital ? 'bow beam · F heavy volley · Tab switch bridge' : piercing ? 'arm / 2× boost'
+      : flight.gunner ? 'fire' : emi ? 'pulse' : smoke ? 'deploy smoke' : mine ? 'deploy mines' : 'warhead';
     setText(hud.inputHint, `${rotationHint} · Arrows thrust · Shift boost · R reverse · Space ${actionHint} · B brake · Z zoom`);
     const bowShip = flight.warships.find((warship) => isActiveWarship(warship) && warship.bowDefense);
     const bowDefense = bowShip?.bowDefense;
@@ -1481,10 +1500,11 @@ function startGame(scene) {
       advice = 'Laser lock · Change your drift';
     } else if (ship.heavyCannons && defense.phase === 'tracking') {
       advice = 'Deck cannons locking · Change your drift';
-    } else if (ems && shield?.active && shieldGap >= 0) advice = 'EMS · Hit the shield directly to suppress it';
-    else if (ems) advice = `EMS · Press Space within ${flight.warhead.radius} u of an exposed system`;
+    } else if (emi && shield?.active && shieldGap >= 0) advice = 'EMI · Hit the shield directly to suppress it';
+    else if (emi) advice = `EMI · Press Space within ${flight.warhead.radius} u of an exposed system`;
     else if (smoke) advice = 'Press Space to lay a smoke screen and end the launch';
     else if (mine) advice = 'Cross the ship’s path · Space lays mines behind you and ends the launch';
+    else if (latch) advice = shield?.active ? 'Latch · Wait for the shield to drop' : 'Latch · Arm with Space, then hit exposed hull nose-first';
     else if (flight.warhead?.shieldDamage && shieldGap >= 0 && shieldGap <= flight.warhead.radius) advice = 'Press Space to damage the shield';
     else if (!flight.gunner && shieldGap >= 0 && shieldGap < 600) advice = 'Shield up · Time your pass for enemy fire';
     else if (criticalClosing && flight.gunner) advice = 'Brake window · Hold B or turn toward magenta and boost';

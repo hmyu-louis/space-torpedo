@@ -25,6 +25,9 @@ const BOOST_ACCELERATION = 42;
 const FORWARD_BRAKE_START = 1.52;
 const FORWARD_BRAKE = 31;
 const FORWARD = new Vector3(0, 0, -1);
+const LANE_RESPONSE = .075;
+const MAX_LATERAL_FRACTION = .45;
+const LANE_ACCELERATION = 18;
 
 const relativePosition = new Vector3();
 const relativeVelocity = new Vector3();
@@ -39,7 +42,7 @@ const mainAcceleration = new Vector3();
 const bowHeading = new Vector3();
 const bowTarget = new Vector3();
 const bowOrientation = new Quaternion();
-const withdrawalVelocity = new Vector3();
+const laneCorrection = new Vector3();
 
 function setEvadeOffset(scout, direction) {
   scout.evadeOffset.copy(direction).setLength(scout.agile ? 106 : EVADE_DISTANCE)
@@ -71,24 +74,27 @@ export function createScout(forwardSpeed, ship) {
     obscuredBySmoke: false,
     evadeOrigin: new Vector3(),
     patrolCenter: new Vector3(),
+    crossingExit: new Vector3(),
     evadeOffset: new Vector3(),
+    evadeEntryVelocity: new Vector3(),
     evadeAttitude: new Vector3(),
     baseOrientation: new Quaternion(),
     cruiseVelocityZ: -forwardSpeed,
-    withdrawalDirection: null,
     evadeTime: 0,
     recognizesGunner: false,
     dodges: 0,
   };
 }
 
-function planEvasion(scout, position, velocity, incomingRound, threatRadius) {
+function planEvasion(scout, position, velocity, incomingRound, threatRadius, externalMotion) {
   if (incomingRound) {
-    evadeFlyby(scout, incomingRound.position, incomingRound.velocity, false, scout.sensors.projectileCorridor);
+    evadeFlyby(scout, incomingRound.position, incomingRound.velocity, false, scout.sensors.projectileCorridor, externalMotion);
     return;
   }
   if (!scout.detectedPlayer) return;
-  const distanceSq = position.distanceToSquared(scout.position);
+  relativePosition.subVectors(position, scout.position);
+  if (externalMotion) relativePosition.sub(externalMotion.offset);
+  const distanceSq = relativePosition.lengthSq();
   if (scout.recognizesGunner) {
     const side = scout.dodges % 2 ? -1 : 1;
     closest.set(side * 0.8, scout.dodges % 3 === 1 ? -.7 : .55, 0);
@@ -102,12 +108,16 @@ function planEvasion(scout, position, velocity, incomingRound, threatRadius) {
     return;
   }
   const dogfight = scout.agile && velocity.lengthSq() > 80 ** 2 && distanceSq < 1050 ** 2;
-  evadeFlyby(scout, position, velocity, dogfight, threatRadius);
+  evadeFlyby(scout, position, velocity, dogfight, threatRadius, externalMotion);
 }
 
-function evadeFlyby(scout, position, velocity, dogfight, threatRadius) {
+function evadeFlyby(scout, position, velocity, dogfight, threatRadius, externalMotion) {
   relativePosition.subVectors(position, scout.position);
   relativeVelocity.subVectors(velocity, scout.velocity);
+  if (externalMotion) {
+    relativePosition.sub(externalMotion.offset);
+    relativeVelocity.sub(externalMotion.drift);
+  }
   const speedSquared = relativeVelocity.lengthSq();
   if (speedSquared < MIN_CLOSING_SPEED ** 2) return;
 
@@ -185,6 +195,7 @@ function startEvasion(scout) {
   scout.evadeAttitude.multiplyScalar(scout.maneuverability);
   scout.dodges++;
   scout.baseOrientation.copy(scout.orientation);
+  scout.evadeEntryVelocity.copy(scout.velocity).setZ(0);
   scout.cruiseVelocityZ = scout.velocity.z;
   scout.evadeTime = 0;
   scout.phase = 'evade';
@@ -208,10 +219,13 @@ function advanceLateralEvasion(scout, time, rate) {
     speed = remaining / RAMP_TIME;
   }
 
-  scout.position.x = scout.evadeOrigin.x + scout.evadeOffset.x * distance / BRAKE_START;
-  scout.position.y = scout.evadeOrigin.y + scout.evadeOffset.y * distance / BRAKE_START;
-  scout.velocity.x = scout.evadeOffset.x * speed * rate / BRAKE_START;
-  scout.velocity.y = scout.evadeOffset.y * speed * rate / BRAKE_START;
+  const settlingTime = Math.min(time, HOLD_START);
+  const drift = settlingTime * (1 - .5 * settlingTime / HOLD_START) / rate;
+  const carry = 1 - settlingTime / HOLD_START;
+  scout.position.x = scout.evadeOrigin.x + scout.evadeOffset.x * distance / BRAKE_START + scout.evadeEntryVelocity.x * drift;
+  scout.position.y = scout.evadeOrigin.y + scout.evadeOffset.y * distance / BRAKE_START + scout.evadeEntryVelocity.y * drift;
+  scout.velocity.x = scout.evadeOffset.x * speed * rate / BRAKE_START + scout.evadeEntryVelocity.x * carry;
+  scout.velocity.y = scout.evadeOffset.y * speed * rate / BRAKE_START + scout.evadeEntryVelocity.y * carry;
 }
 
 function smoothStep(fraction) {
@@ -269,22 +283,39 @@ function advanceEvasion(scout, dt) {
   if (time >= HOLD_START + cooldown) scout.phase = 'cruise';
 }
 
-function advanceWithdrawal(scout, dt) {
-  if (scout.driveOnline) {
-    const acceleration = 26 * scout.maneuverability;
-    withdrawalVelocity.copy(scout.withdrawalDirection).multiplyScalar(scout.withdrawalSpeed).sub(scout.velocity);
-    scout.velocity.add(withdrawalVelocity.clampLength(0, acceleration * dt));
+function advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion) {
+  // Keep making forward progress and use the transverse jets to return to the exit lane.
+  const { crossingExit, position, velocity } = scout;
+  const externalOffset = externalMotion?.offset;
+  laneCorrection.set(crossingExit.x - position.x - (externalOffset?.x ?? 0),
+    crossingExit.y - position.y - (externalOffset?.y ?? 0), 0)
+    .multiplyScalar(LANE_RESPONSE).clampLength(0, Math.abs(scout.cruiseVelocityZ) * MAX_LATERAL_FRACTION);
+  laneCorrection.x -= velocity.x;
+  laneCorrection.y -= velocity.y;
+  laneCorrection.clampLength(0, LANE_ACCELERATION * scout.maneuverability * dt);
+  velocity.add(laneCorrection);
+  position.x += (scout.previousVelocity.x + velocity.x) * dt * .5;
+  position.y += (scout.previousVelocity.y + velocity.y) * dt * .5;
+
+  const turnRate = bowTurnRate ?? .5 * scout.maneuverability;
+  if (turnRate > 0) {
+    if (bowTurnRate === null) bowTarget.copy(velocity).normalize();
+    else {
+      bowTarget.subVectors(playerPosition, position);
+      if (externalOffset) bowTarget.sub(externalOffset);
+      bowTarget.normalize();
+    }
     bowHeading.copy(FORWARD).applyQuaternion(scout.orientation);
-    bowOrientation.setFromUnitVectors(bowHeading, scout.withdrawalDirection).multiply(scout.orientation);
-    scout.orientation.rotateTowards(bowOrientation, .85 * scout.maneuverability * dt);
-    updateAngularMotion(scout, dt);
-    scout.rcsForce.subVectors(scout.velocity, scout.previousVelocity).applyQuaternion(inverseOrientation)
-      .multiplyScalar(1 / (70 * dt)).clampScalar(-1, 1);
+    bowOrientation.setFromUnitVectors(bowHeading, bowTarget).multiply(scout.orientation);
+    scout.orientation.rotateTowards(bowOrientation, turnRate * dt);
   }
-  scout.position.addScaledVector(scout.previousVelocity, dt * .5).addScaledVector(scout.velocity, dt * .5);
+  updateAngularMotion(scout, dt);
+  scout.rcsForce.copy(laneCorrection).applyQuaternion(inverseOrientation)
+    .multiplyScalar(1 / (70 * dt)).clampScalar(-1, 1);
 }
 
-export function advanceScout(scout, playerPosition, playerVelocity, dt, incomingRound, bowTurnRate = null, threatRadius = THREAT_RADIUS) {
+export function advanceScout(scout, playerPosition, playerVelocity, dt, incomingRound, bowTurnRate = null, threatRadius = THREAT_RADIUS,
+    externalMotion) {
   if (dt <= 0) return;
   scout.previousPosition.copy(scout.position);
   scout.previousVelocity.copy(scout.velocity);
@@ -292,21 +323,10 @@ export function advanceScout(scout, playerPosition, playerVelocity, dt, incoming
   scout.boosting = false;
   scout.rcsForce.set(0, 0, 0);
   scout.rcsTorque.set(0, 0, 0);
-  if (scout.withdrawalDirection) {
-    advanceWithdrawal(scout, dt);
-    return;
+  if (bowTurnRate === null && scout.phase === 'cruise') {
+    planEvasion(scout, playerPosition, playerVelocity, incomingRound, threatRadius, externalMotion);
   }
-  if (bowTurnRate === null) {
-    if (scout.phase === 'cruise') planEvasion(scout, playerPosition, playerVelocity, incomingRound, threatRadius);
-    if (scout.phase !== 'cruise') advanceEvasion(scout, dt);
-  } else {
-    if (bowTurnRate > 0) {
-      bowHeading.copy(FORWARD).applyQuaternion(scout.orientation);
-      bowTarget.subVectors(playerPosition, scout.position).normalize();
-      bowOrientation.setFromUnitVectors(bowHeading, bowTarget).multiply(scout.orientation);
-      scout.orientation.rotateTowards(bowOrientation, bowTurnRate * dt);
-    }
-    updateAngularMotion(scout, dt);
-  }
+  if (scout.phase === 'cruise') advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion);
+  else advanceEvasion(scout, dt);
   scout.position.z += (scout.previousVelocity.z + scout.velocity.z) * dt * 0.5;
 }

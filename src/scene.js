@@ -27,6 +27,7 @@ const GRAPHITE = 0x202c37;
 const RUST = 0xb76a42;
 const AMBER = 0xffad56;
 const CYAN = 0x83e9f0;
+const LATCH_GLOW = 0xffd477;
 const CORAL = 0xff786b;
 const PULSE = 0x84ff61;
 const BOX = new THREE.BoxGeometry();
@@ -1710,6 +1711,15 @@ export function createScene(canvas) {
   const shipViews = new Map([[ship, scout]]);
   const sky = makeSky();
   const torpedo = makeTorpedo();
+  const latchHull = profileGeometry([3.25, 2.9, 13.4], [
+    [-.5, .17, .17], [-.27, .86, .86], [-.08, 1, 1], [.34, 1, 1], [.5, .72, .72],
+  ], [SLATE, PALE, GRAPHITE, LATCH_GLOW], .28);
+  const latchHullMaterial = new THREE.MeshStandardMaterial({ roughness: .65, vertexColors: true });
+  const latchPlume = makePlumeGeometry(1.45, 7);
+  const latchPlumeMaterial = new THREE.MeshBasicMaterial({
+    color: LATCH_GLOW, vertexColors: true, toneMapped: false, transparent: true,
+    opacity: .82, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
   const beamView = makeBeamView();
   const enemyBeamViews = Array.from({ length: BATTLESHIP.beamSalvo }, () => makeBeamView(0xffadb8, 0xff335c));
   const bowBeamView = makeBeamView(0xffe8f7, 0xff42ad, BATTLESHIP.bowBeam.radius, 26);
@@ -1832,6 +1842,29 @@ export function createScene(canvas) {
     for (const view of wingViews.values()) view.group.visible = false;
   }
 
+  function showLatch(view, latch, burnVisible = true) {
+    const active = latch?.remaining > 0;
+    if (active && !view.latch) {
+      const group = new THREE.Group();
+      const body = new THREE.Mesh(latchHull, latchHullMaterial);
+      body.position.z = 6.5;
+      const plume = new THREE.Mesh(latchPlume, latchPlumeMaterial);
+      plume.position.z = 13;
+      plume.scale.set(1.75, 1.75, 5);
+      group.add(body, plume);
+      view.group.add(group);
+      view.latch = { group, plume };
+    }
+    if (!view.latch) return;
+    const { group, plume } = view.latch;
+    group.visible = active;
+    if (active) {
+      group.position.copy(latch.anchor);
+      group.quaternion.copy(latch.orientation);
+      plume.visible = burnVisible;
+    }
+  }
+
   function showWarships(state, alpha, reducedMotion, focus = null, zoomed = false) {
     hideWarships();
     const detailRange = state.warships.length <= 3 ? Infinity : (zoomed ? 3600 : 1800) ** 2;
@@ -1850,6 +1883,7 @@ export function createScene(canvas) {
       view.showBay(warship.bayShutter);
       view.showDamage(warship.scoutDamage);
       view.showModuleDamage(warship);
+      showLatch(view, warship.latch);
     }
   }
 
@@ -1998,6 +2032,7 @@ export function createScene(canvas) {
     scout.showDefense(preview, false);
     scout.showShield(preview?.shield, 0);
     scout.showBay(preview?.bayShutter);
+    showLatch(scout, preview?.latch, false);
     scout.group.visible = false;
     torpedo.group.visible = false;
     if (playerBattleship) playerBattleship.group.visible = false;
@@ -2057,8 +2092,9 @@ export function createScene(canvas) {
     torpedo.singleMuzzle.visible = !isScatter;
     torpedo.scatterMuzzle.visible = isScatter;
     torpedo.trim.color.setHex(profile.id === 'beam' ? PULSE : isScatter ? 0xc0a2ff :
-      profile.id === 'ems' ? 0xaeb4ff : profile.id === 'flak' ? 0xff9267 : profile.id === 'nuclear' ? CORAL :
-        profile.id === 'smoke' ? 0xc2c7cb : profile.id === 'mine' ? 0xd9ef83 : profile.id === 'cannon' ? AMBER : CYAN);
+      profile.id === 'emi' ? 0xaeb4ff : profile.id === 'flak' ? 0xff9267 : profile.id === 'nuclear' ? CORAL :
+        profile.id === 'smoke' ? 0xc2c7cb : profile.id === 'mine' ? 0xd9ef83 :
+          profile.id === 'latch' ? LATCH_GLOW : profile.id === 'cannon' ? AMBER : CYAN);
     torpedo.exhaust.color.setHex(profile.id === 'nuclear' ? 0xffa166 : 0x63ddff);
     torpedo.plume.visible = boostLevel > 0;
     torpedo.plume.scale.z = boostLevel === 2 ? 3.6 : 2.2;
@@ -2198,17 +2234,17 @@ export function createScene(canvas) {
     const focus = result.warship;
     showWarships(state, 1, reducedMotion, focus);
     const scout = warshipView(state.warships.indexOf(focus), focus.ship);
-    const ems = result.kind.startsWith('ems-');
+    const emi = result.kind.startsWith('emi-');
     const mineDeployment = result.kind === 'mine-deployed';
-    const shieldHit = result.kind === 'shield' || result.kind === 'shield-overload' || result.kind === 'ems-shield' || result.kind === 'ems-blocked';
+    const shieldHit = result.kind === 'shield' || result.kind === 'shield-overload' || result.kind === 'emi-shield' || result.kind === 'emi-blocked';
     scout.showShield(focus.shield, shieldHit ? Math.max(0, .24 - timeSince * .55) : 0);
     const interceptor = result.interceptor;
     const intercepted = Boolean(interceptor);
     const hullDamage = result.hullDamage ?? 0;
     const destroyed = focus.defeated;
-    const scoutHit = result.kind === 'hull' || result.kind === 'target';
+    const scoutHit = result.kind === 'hull' || result.kind === 'target' || result.kind === 'latch';
     const impactDamage = scoutHit ? result.launchDamage : 0;
-    const contact = intercepted || scoutHit || ems ||
+    const contact = intercepted || scoutHit || emi ||
       ['crash', 'debris', 'debris-strike', 'detonation', 'cannon', 'heavy-cannon', 'ship-flak', 'scatter', 'ship-beam', 'bow-beam', 'point-defense', 'shield', 'shield-overload'].includes(result.kind);
     const fuelExhausted = result.kind === 'fuel';
     if (contact || fuelExhausted || mineDeployment) {
@@ -2263,7 +2299,7 @@ export function createScene(canvas) {
       if (direction.lengthSq() < .05) direction.set(1, 0, 0);
       if (direction.dot(scratch) < 0) direction.negate();
       direction.addScaledVector(interceptor.direction, .60).addScaledVector(UP, .48);
-    } else if (result.kind === 'hull' && hullDamage > 0) {
+    } else if ((result.kind === 'hull' || result.kind === 'latch') && hullDamage > 0) {
       direction.normalize().multiplyScalar(.35).add(surfaceNormal);
       direction.addScaledVector(UP, surfaceNormal.y < -.4 ? -.26 : .31);
     } else if (direction.lengthSq() < 2) {
@@ -2297,11 +2333,11 @@ export function createScene(canvas) {
     impact.group.position.copy(impactDamage > 0 ? impact.breach.position : pose).addScaledVector(cameraRelative, .66);
     impact.group.quaternion.copy(camera.quaternion);
     impact.group.scale.setScalar(intercepted ? .56 : 1);
-    const color = ems ? 0xaeb4ff : result.success || shieldHit ? CYAN : intercepted ? CORAL : AMBER;
+    const color = emi ? 0xaeb4ff : result.success || shieldHit ? CYAN : intercepted ? CORAL : AMBER;
     impact.update(Math.max(0, timeSince), color, reducedMotion, contact, destroyed ? 0 : impactDamage);
     breakupView.show(state.breakups, state.time + timeSince, camera, reducedMotion);
     combat.show(state, camera, 1, timeSince, reducedMotion);
-    combat.showBlast(result.point, result.blastRadius, camera.quaternion, timeSince, reducedMotion, ems ? color : undefined);
+    combat.showBlast(result.point, result.blastRadius, camera.quaternion, timeSince, reducedMotion, emi ? color : undefined);
     smokeView.show(state.smoke, camera);
     mineView.show(state.mines, state.time, 1, reducedMotion);
     render();

@@ -515,12 +515,13 @@ kbd {
 #flight-shield[data-state='overloaded'] { color: var(--danger); }
 #flight-smoke { color: #d9dfe2; }
 #flight-mines { color: #d9ef83; }
+#flight-latch { color: #ffe18e; }
 #flight-escape { color: var(--cyan); }
 #flight-escape[data-state='near'] { color: var(--danger); }
 #flight-signature[data-state='silent'] { color: var(--cyan); }
 #flight-signature[data-state='tracked'] { color: var(--danger); }
-#flight-ems-systems { color: var(--lead); }
-#flight-ems-guards { color: #9fc2ff; }
+#flight-emi-systems { color: var(--lead); }
+#flight-emi-guards { color: #9fc2ff; }
 #flight-bay { color: #ffc678; }
 #flight-bay[data-state='open'] { color: var(--lead); }
 

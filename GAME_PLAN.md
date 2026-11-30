@@ -9,7 +9,7 @@ The proposed first release is a single-player browser arcade game with six missi
 1. **Read the briefing.** Inspect the target ship and selected Torpedo side by side. Drag either model or focus it and use the arrow keys to rotate independently. The first mission starts with a ready-to-fly build and puts Launch in focus.
 2. **Choose a configuration.** Eight Torpedo configurations share one selector, with a built-in booster on each. The briefing stays visible while you compare.
 3. **Fly the approach.** Start on a random heading with the same 8–22 u/s drift range as the wreck field. Find the ship on the HUD, then use Shift to build momentum. Rotate or translate with RCS, and hold B to counter drift before reaching the hull.
-4. **Strike the ship.** Warhead configurations resolve on impact or detonation. Beam, Cannon, Scatter, and Flak fire from range. EMS creates openings for the next strike. The debrief shows cumulative damage.
+4. **Strike the ship.** Warhead configurations resolve on impact or detonation. Beam, Cannon, Scatter, and Flak fire from range. EMI creates openings for the next strike. The debrief shows cumulative damage.
 5. **Refit between launches.** Pick the next configuration while enemy ships remain in the wreck zone. Keep hull damage, subsystem damage, surviving interceptors, and each ship's progress toward the exit. Pause the simulation between flights and randomize the starting position on each launch.
 
 In a Frigate run, you can thrust below its shield shell, roll to keep the underside in view, and use an opposite burst to correct your sideways drift before hitting an exposed service bay. An early main engine burn buys distance from a pursuer and leaves more momentum to manage on the final approach.
@@ -25,7 +25,7 @@ In a Frigate run, you can thrust below its shield shell, roll to keep the unders
 | Reverse thrust | Hold R | To be designed with touch flight |
 | RCS brake | Hold B to cancel world-space drift | Brake button |
 | Forward thrust | Hold Shift | Hold the right-side burn button |
-| Attack | Space deploys Smoke or Mine, detonates High-Explosive or EMS, or fires Beam, Cannon, Scatter, or Flak | Attack button |
+| Attack | Space deploys Smoke or Mine, detonates High-Explosive or EMI, or fires Beam, Cannon, Scatter, or Flak | Attack button |
 | Armor-Piercing | Press Space to arm. Hold Space to use the 3-second reserve at double thrust and fuel flow | To be designed with touch flight |
 | Change view | C | Camera button |
 | Toggle 2× camera zoom | Z | Zoom button |
@@ -61,7 +61,7 @@ The Torpedo has one configuration slot. Each package sets booster performance, p
 | Smoke | 102 kg | 150 kg | 145 u/s² | 45 s | 95°/s | 2 |
 | Mine | 102 kg | 150 kg | 145 u/s² | 45 s | 95°/s | 2 |
 | High-Explosive | 108 kg | 172 kg | 105 u/s² | 30 s | 70°/s | 3 |
-| EMS | 102 kg | 150 kg | 145 u/s² | 45 s | 95°/s | 2 |
+| EMI | 102 kg | 150 kg | 145 u/s² | 45 s | 95°/s | 2 |
 | Beam, Cannon, Scatter, Flak | 84 kg | 136 kg | 145 u/s² | 45 s | 95°/s | 3 |
 
 Beam, Cannon, Scatter, and Flak weigh 52 kg dry and carry 84 kg of shared propellant. Beam deals 20 base damage per second within 2,400 units and uses 0.75 kg per second while firing. Cannon and Scatter fire visible rounds with a nominal range of 6,000 units. The rounds inherit current craft velocity and retain speed and damage in flight. Recoil compensation costs 0.55 kg per Cannon shot or 0.95 kg per five-round Scatter burst. Flak fires short-range proximity shells with a nominal range of 3,600 units and uses 0.85 kg per shot. Its 75-unit blast can catch several nearby interceptors, and direct hits can damage exposed subsystems. Hull contact ends the run.
@@ -76,7 +76,7 @@ Space arms or triggers the fitted warhead. Subsystems have one to three durabili
 | Smoke | Deploys a 30-second cloud with a 900 u manual burst or 450 u on shield impact or a damaging hit | Blocking sensors and draining shield charge for a follow-up launch |
 | Mine | Lays eight mines per launch with 3 s to arm, a 140 u proximity trigger, and a timed blast after 90 s | Covering a projected route across launches |
 | High-Explosive | Detonates on command within a 410-unit radius | Flexible approach geometry at lower acceleration |
-| EMS | Direct shield contact suppresses the shield for 30 seconds. An exposed pulse temporarily disables individual systems within 320 units for 30 seconds. Systems outside the radius keep working. | Setting up a follow-up strike |
+| EMI | Direct shield contact suppresses the shield for 30 seconds. An exposed pulse temporarily disables individual systems within 320 units for 30 seconds. Systems outside the radius keep working. | Setting up a follow-up strike |
 
 The garage shows the mass, booster acceleration, burn reserve, and turn rate for each configuration. The test range has a straightaway, a set of offset navigation rings above and below the launch heading, and marked dummy nodes on different faces of a practice hull. It uses the same cameras and flight code as the missions.
 
@@ -99,7 +99,7 @@ Build low-poly ships with recognizable silhouettes from above, below, and astern
 - **Point defense.** All ships warn before firing bursts with visible yellow tracers. The Scout engages within 480 units, the Frigate within 1,300, and the Carrier within 1,650. Up to three Frigate mounts or four Carrier mounts fire together. They capture your drift and booster acceleration at the start of the warning and commit to that prediction for the burst. The Carrier can also use one mount at a time to intercept incoming rounds within 720 units. It needs an intact mount with a clear line to the intercept point.
 - **Flak.** The Frigate and Cruiser can each fire two flak turrets at once within 2,800 units. The turrets lock on and fire two volleys of proximity shells that can also burst at their predicted intercept point.
 - **Cruiser.** Sensors acquire at 6,500 units and retain contact to 7,200. Up to six unobstructed heavy turrets on the upper and lower decks fire three volleys out to 6,000 units. A pair of stern lasers fires one at a time after a lock warning within 3,000 units. Point defense engages within 1,750. The reinforced hull takes reduced impact, ranged, and blast damage.
-- **Shields and weapons.** Working shields open during actual fire or a Carrier launch and come back up after the opening. Active shells stop all incoming attacks. Cannon and Scatter hits and nearby High-Explosive detonations drain shield charge. Smoke covering the shell surface pauses recharge and drains up to 5 charge per second. Outside Smoke, charge recovers gradually until an overload. An overloaded shield goes offline for 30 seconds of flight and returns fully charged. EMS can also suppress the shield for 30 seconds, and an exposed generator can be destroyed to keep it down for the rest of the ambush. Individual weapon mounts remain disabled when destroyed. Destroying the Carrier’s lower launch bay prevents further launches.
+- **Shields and weapons.** Working shields open during actual fire or a Carrier launch and come back up after the opening. Active shells stop all incoming attacks. Cannon and Scatter hits and nearby High-Explosive detonations drain shield charge. Smoke covering the shell surface pauses recharge and drains up to 5 charge per second. Outside Smoke, charge recovers gradually until an overload. An overloaded shield goes offline for 30 seconds of flight and returns fully charged. EMI can also suppress the shield for 30 seconds, and an exposed generator can be destroyed to keep it down for the rest of the ambush. Individual weapon mounts remain disabled when destroyed. Destroying the Carrier’s lower launch bay prevents further launches.
 - **Carrier shutter.** The lower launch bay stays open. An armored shutter covers the upper bay for 7 seconds, then retracts for 4 seconds. When it is closed, shots and impacts hit the shutter and blasts cannot damage the upper bay module. The flight HUD shows the current state and time until it changes.
 - **Shield gate.** Put a visible opening in a shield panel. Its edges fill during the closing warning and show the occupied space once closed. Contact with a closed segment ends the launch. Place the first shield near a visible ship landmark so the player can judge its depth from either view.
 - **Turret sweep.** Draw a thin preview of the sweep, then light the active ribbon and show its width. A dive under or climb over the active space should read clearly. Contact ends the launch. Start with generous warning and recovery windows.
@@ -111,7 +111,7 @@ Pair colors with shapes and timing cues. Show fixed defense positions and initia
 | Mission | Clear condition | Optional medal goal | What changes |
 | --- | --- | --- | --- |
 | 1. Listening Post | Destroy the Scout by disabling any primary weak point | Disable a three-point weak point or both linked belly nodes | Correct your course after the Scout dodges, or come around to attack a different face |
-| 2. Shield Break | Destroy the Frigate | Disable a primary module | Time the firing opening or use EMS to expose the generator |
+| 2. Shield Break | Destroy the Frigate | Disable a primary module | Time the firing opening or use EMI to expose the generator |
 | 3. Launch Bays | Destroy the Carrier | Disable the upper bay during an opening | Approach while the Carrier launches interceptors and covers the bays with point defense |
 | 4. Iron Bastion | Destroy the Cruiser | Disable the stern drive manifold | Evade deck cannons and stern lasers while setting up successive strikes |
 | 5. Siege Line | Destroy the Battleship | Disable the bow beam emitter | Use wreckage for cover or flank the bow beam to expose the shield generator and weak points |
@@ -137,7 +137,7 @@ The Battleship is about 40% longer than the Cruiser, with a broad armored bow an
 
 The bow beam charges for 2.4 seconds. The ship can adjust its heading for the first 0.8 seconds. It holds the firing line for the remaining 1.6 seconds and previews it with a visible marker. The beam fires for 0.8 seconds and then cools down for 10 seconds. Wreckage blocks the beam. The bow cannon opens the shield when the beam fires. Group deck fire into salvos so the player can read their openings too.
 
-The 210-point shield recharges at 14 points per second and follows the 30-second overload and EMS rules. The exposed dorsal generator permanently drops the shield if destroyed. The bow emitter has 6 durability and permanently disables the main beam when destroyed. The ventral reactor and stern drive give a flanking torpedo exposed weak points. Cannon hits deal 4% to bare armor and normal damage to exposed subsystems. A shield-opening sortie can set up attacks on the generator, beam, or hull.
+The 210-point shield recharges at 14 points per second and follows the 30-second overload and EMI rules. The exposed dorsal generator permanently drops the shield if destroyed. The bow emitter has 6 durability and permanently disables the main beam when destroyed. The ventral reactor and stern drive give a flanking torpedo exposed weak points. Cannon hits deal 4% to bare armor and normal damage to exposed subsystems. A shield-opening sortie can set up attacks on the generator, beam, or hull.
 
 ### First Mission Layout
 

@@ -7,9 +7,6 @@ export function isCrossingExit(position) {
   return position.z <= CROSSING_EXIT_Z;
 }
 
-// Warships cruise toward negative Z and dodge around their assigned lane.
-export function distanceToEscape({ x, y, z }, withdrawalDirection) {
-  const heading = withdrawalDirection ? x * withdrawalDirection.x + y * withdrawalDirection.y + z * withdrawalDirection.z : -z;
-  const remaining = WRECK_ZONE_RADIUS ** 2 - x * x - y * y - z * z;
-  return Math.max(0, -heading + Math.sqrt(Math.max(0, heading * heading + remaining)));
+export function crossingExitZ(x, y) {
+  return -Math.sqrt(Math.max(0, WRECK_ZONE_RADIUS ** 2 - x * x - y * y));
 }

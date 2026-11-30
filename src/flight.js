@@ -7,23 +7,24 @@ import { addShipDebris, advanceDebris, advanceDebrisOrientation, bounceDebris, c
 import { FLIGHT_SCHOOL, PRACTICE_DRONE_VELOCITY, SCHOOL_TARGETS, TRAINING_DRONE, TRAINING_HULK,
   advancePracticeTarget, createSchoolDrill } from './flight-school.js';
 import { SCATTER_PATTERN, absorbShieldHit, addRound, advanceDefense, advanceInterceptorBeam, advanceShield, createDefense, createShield, disableShield,
-  holdFireForEms, openShieldForFire, resetDefense, suppressShield } from './combat.js';
+  holdFireForEmi, openShieldForFire, resetDefense, suppressShield } from './combat.js';
 import { INTERCEPTOR_BEAM_RANGE, SCREEN_RADIUS, advanceInterceptors, createInterceptorWing, fireInterceptorDefenseBeam, interceptorCanIntercept,
   interceptorName, launchInterceptor, resetInterceptorBeam, suppressInterceptorBeam, traceInterceptors, traceMovingSphere,
   vacantScreenSlot } from './interceptor.js';
+import { attachLatch, commitLatchMotion, projectLatchMotion, removeLatchMotion } from './latch.js';
 import { MINE_BLAST, MINE_DEFENSE_RANGE, MINE_SCAN_INTERVAL, MINE_TRIGGER_RANGE, deployMinefield } from './mines.js';
 import { RCS_JETS, rcsFuelRate, resolveRcs } from './rcs.js';
-import { BATTLESHIP, CARRIER, CRUISER, FRIGATE, SCOUT, isActiveWarship, isEmsModule, moduleOnline } from './ships.js';
+import { BATTLESHIP, CARRIER, CRUISER, FRIGATE, SCOUT, isActiveWarship, isEmiModule, moduleOnline } from './ships.js';
 import { advanceScout, createScout, scanIncomingRounds, updateShipTracking } from './scout.js';
 import { SMOKE_RADIUS, advanceSmoke, createSmokeCloud, smokeObscures, smokeShieldDrain } from './smoke.js';
 import { MAX_TORPEDO_DEPLOYMENT_RANGE, SILENT_DETECTION_RANGE, WRECK_ZONE_RADIUS,
-  distanceToEscape, isCrossingExit } from './wreck-zone.js';
+  crossingExitZ, isCrossingExit } from './wreck-zone.js';
 
 export { RCS_JETS, SCOUT };
 
 export const FIXED_STEP = 1 / 60;
-export const EMS_DURATION = 30;
-const EMS_IDENTIFICATION_RANGE = 2400;
+export const EMI_DURATION = 30;
+const EMI_IDENTIFICATION_RANGE = 2400;
 const INTERCEPTOR_SHARED_COOLDOWN = 1.2;
 const SCATTER_INTERCEPT_LIMIT = 3;
 export const BREAKUP_DURATION = 1.56;
@@ -62,11 +63,18 @@ function torpedoConfiguration(profile) {
   };
 }
 
+const PIERCING_HANDLING = {
+  dryMass: 42, fuelMass: 30, boostAcceleration: 175, boostReserve: 20,
+  doubleBoostDuration: 3, pitchYawRate: 110, rollRate: 140, integrity: 1, radius: 0,
+};
+
 const TORPEDO_CONFIGS = {
   battleship: BATTLESHIP_PROFILE,
   'armor-piercing': torpedoConfiguration({
-    id: 'armor-piercing', label: 'Armor-Piercing', dryMass: 42, fuelMass: 30, boostAcceleration: 175,
-    boostReserve: 20, doubleBoostDuration: 3, pitchYawRate: 110, rollRate: 140, integrity: 1, radius: 0,
+    ...PIERCING_HANDLING, id: 'armor-piercing', label: 'Armor-Piercing',
+  }),
+  latch: torpedoConfiguration({
+    ...PIERCING_HANDLING, id: 'latch', label: 'Latch', impactDamage: 12, latchDuration: 30,
   }),
   smoke: torpedoConfiguration({
     id: 'smoke', label: 'Smoke', dryMass: 48, fuelMass: 34, boostAcceleration: 145,
@@ -76,8 +84,8 @@ const TORPEDO_CONFIGS = {
     id: 'nuclear', label: 'High-Explosive', dryMass: 64, fuelMass: 36, boostAcceleration: 105,
     boostReserve: 10, pitchYawRate: 70, rollRate: 90, integrity: 3, radius: 410, hull: 145, module: 4.6, shieldDamage: 195,
   }),
-  ems: torpedoConfiguration({
-    id: 'ems', label: 'EMS', dryMass: 48, fuelMass: 34, boostAcceleration: 145,
+  emi: torpedoConfiguration({
+    id: 'emi', label: 'EMI', dryMass: 48, fuelMass: 34, boostAcceleration: 145,
     boostReserve: 15, pitchYawRate: 95, rollRate: 120, integrity: 2, radius: 320,
   }),
   mine: torpedoConfiguration({
@@ -92,6 +100,7 @@ const TORPEDO_CONFIGS = {
 
 export function getTorpedoConfiguration(id) {
   if (Object.hasOwn(TORPEDO_CONFIGS, id)) return TORPEDO_CONFIGS[id];
+  if (id === 'ems') return TORPEDO_CONFIGS.emi;
   if (id === 'close') return TORPEDO_CONFIGS.smoke;
   if (id === 'kinetic' || id === 'needle') return TORPEDO_CONFIGS['armor-piercing'];
   return TORPEDO_CONFIGS.cannon;
@@ -116,7 +125,7 @@ export const MISSIONS = {
     scoutSpeed: 60,
     boundaryRadius: SCOUT.boundaryRadius,
     parTime: 30,
-    briefing: `The Frigate has ${FRIGATE.scatter.length} five-round Scatter turrets and ${FRIGATE.flak.length} flak turrets. Overload its shield, use EMS, or strike while it fires.`,
+    briefing: `The Frigate has ${FRIGATE.scatter.length} five-round Scatter turrets and ${FRIGATE.flak.length} flak turrets. Overload its shield, use EMI, or strike while it fires.`,
   },
   'launch-bays': {
     id: 'launch-bays',
@@ -138,7 +147,7 @@ export const MISSIONS = {
     boundaryRadius: SCOUT.boundaryRadius,
     parTime: 38,
     medalTarget: 'stern-drive',
-    briefing: `Overload the shield, use EMS, or strike while the Cruiser fires. Watch for ${CRUISER.cannons.length} heavy cannons, ${CRUISER.flak.length} flak turrets, and two stern lasers.`,
+    briefing: `Overload the shield, use EMI, or strike while the Cruiser fires. Watch for ${CRUISER.cannons.length} heavy cannons, ${CRUISER.flak.length} flak turrets, and two stern lasers.`,
   },
   'siege-line': {
     id: 'siege-line',
@@ -258,7 +267,7 @@ const shipCollision = new Map([SCOUT, FRIGATE, CARRIER, CRUISER, BATTLESHIP, TRA
   const scale = ship.scale ?? 1;
   const hullBoxes = ship.hull.map((part) => collisionBox(part, scale));
   const targetBoxes = ship.targets.map((part) => collisionBox(part, scale));
-  const emsBoxes = targetBoxes.filter(({ part }) => isEmsModule(ship, part));
+  const emiBoxes = targetBoxes.filter(({ part }) => isEmiModule(ship, part));
   const hullBounds = collisionBounds(hullBoxes);
   const targetBounds = collisionBounds(targetBoxes);
   const open = { hullBoxes, targetBoxes, hullBounds, targetBounds, blastBounds: hullBounds.clone().union(targetBounds),
@@ -274,7 +283,7 @@ const shipCollision = new Map([SCOUT, FRIGATE, CARRIER, CRUISER, BATTLESHIP, TRA
   const breakupCenter = hullBounds.getCenter(new Vector3());
   const hullSize = hullBounds.getSize(new Vector3());
   const hullRadius = breakupCenter.length() + hullSize.length() * .5;
-  return [ship, { open, closed, emsBoxes, breakupCenter, hullSize, hullRadius }];
+  return [ship, { open, closed, emiBoxes, breakupCenter, hullSize, hullRadius }];
 }));
 
 function collisionFor(ship, shutterClosed) {
@@ -385,6 +394,10 @@ function createWarship(ship, speed, offset, name, entrySetback) {
   }
   scout.previousPosition.copy(scout.position);
   scout.patrolCenter.set(scout.position.x, scout.position.y, 0);
+  if (entrySetback !== null) {
+    const { x, y } = scout.patrolCenter;
+    scout.crossingExit.set(x, y, crossingExitZ(x, y));
+  }
   return {
     name, ship, scout,
     defense: createDefense(),
@@ -396,9 +409,9 @@ function createWarship(ship, speed, offset, name, entrySetback) {
     wreckDefense: { phase: 'idle', mounts: [], aim: new Vector3(), nextScanAt: 0, lastShotAt: -Infinity, holdFire: false },
     shield: createShield(ship.shield),
     moduleSuppression: {},
-    identifiedEms: false,
-    emsTimeToPulse: null,
-    emsHoldRemaining: 0,
+    identifiedEmi: false,
+    emiTimeToPulse: null,
+    emiHoldRemaining: 0,
     nextInterceptorDefenseAt: 0,
     interceptorDefenseVolley: null,
     bayShutter: ship.bayShutter ? { closed: true, remaining: ship.bayShutter.closedTime } : null,
@@ -408,9 +421,7 @@ function createWarship(ship, speed, offset, name, entrySetback) {
     launchHullDamage: 0,
     defeated: false,
     escaped: null,
-    attacked: false,
-    incomingExposure: 0,
-    nextRouteCheck: 0,
+    latch: null,
   };
 }
 
@@ -581,9 +592,9 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
   for (const warship of warships) {
     warship.scout.recognizesGunner = gunner;
     warship.launchHullDamage = warship.scoutDamage;
-    warship.identifiedEms = false;
-    warship.emsTimeToPulse = null;
-    warship.emsHoldRemaining = 0;
+    warship.identifiedEmi = false;
+    warship.emiTimeToPulse = null;
+    warship.emiHoldRemaining = 0;
     warship.wreckDefense.holdFire = false;
     warship.wreckDefense.nextScanAt = state.time;
     warship.wreckDefense.phase = 'idle';
@@ -605,7 +616,6 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     const pose = warship.scout;
     pose.detectedPlayer = pose.detectedIncomingFire = false;
     warship.incomingRound = null;
-    warship.incomingExposure = 0;
     pose.previousPosition.copy(pose.position);
     pose.previousVelocity.copy(pose.velocity);
     pose.previousOrientation.copy(pose.orientation);
@@ -706,7 +716,6 @@ function scoreWin(state, result) {
 }
 
 function armorPiercingResult(state, warship, point, target) {
-  warship.attacked = true;
   const result = makeResult(target ? 'target' : 'hull', point, target?.id);
   result.warship = warship;
   const impactSpeed = state.velocity.distanceTo(warship.scout.velocity);
@@ -714,6 +723,39 @@ function armorPiercingResult(state, warship, point, target) {
   addHullDamage(state, warship, Math.round(impact * (warship.ship === SCOUT ? 1 : warship.ship.damageScale)));
   if (target) damageSubsystem(state, warship, target, target.hp);
   if (warship.ship === SCOUT) sinkWarship(state, warship);
+  return result;
+}
+
+function latchImpact(state, warship, point, box) {
+  const { scout, ship, shield } = warship;
+  const result = makeResult(shield?.active ? 'shield' : 'latch', point);
+  result.warship = warship;
+  if (shield?.active) {
+    shield.flash = .24;
+    return result;
+  }
+
+  const inverse = scout.orientation.clone().invert();
+  const anchor = point.clone().sub(scout.position).applyQuaternion(inverse);
+  const orientation = inverse.clone().multiply(state.orientation);
+  const direction = FORWARD.clone().applyQuaternion(orientation);
+  const approach = state.velocity.clone().sub(scout.velocity).applyQuaternion(inverse).normalize();
+  const { axis, side } = nearestBoxFace(anchor, box);
+  if (direction[axis] * side > -.55 || approach.dot(direction) < .55) {
+    result.latchStatus = 'glanced';
+    return result;
+  }
+
+  const { impactDamage, latchDuration } = state.warhead;
+  addHullDamage(state, warship, Math.round(impactDamage * (ship === SCOUT ? 1 : ship.damageScale)));
+  const burn = Math.min(latchDuration, state.boostRemaining);
+  if (warship.defeated) result.latchStatus = 'destroyed';
+  else if (warship.latch?.remaining > 0) result.latchStatus = 'occupied';
+  else if (burn <= EPSILON) result.latchStatus = 'spent';
+  else {
+    attachLatch(warship, anchor, orientation, burn, shipCollision.get(ship).hullRadius);
+    result.latchStatus = 'attached';
+  }
   return result;
 }
 
@@ -725,6 +767,7 @@ function addBreakup(state, position, radius, velocity) {
 function sinkWarship(state, warship) {
   if (!isActiveWarship(warship)) return;
   warship.defeated = true;
+  warship.latch = null;
   warship.scout.detectedPlayer = false;
   if (warship.squadron) warship.squadron.nextLaunch = null;
   const { breakupCenter, hullSize } = shipCollision.get(warship.ship);
@@ -752,6 +795,7 @@ function damageSubsystem(state, warship, target, strength) {
   if (before > 0 && warship.targetDurability[target.id] === 0) {
     if (target.system === 'shield') disableShield(warship.shield);
     if (target.system === 'bow-beam') resetDefense(warship.bowDefense);
+    if (target.id === 'stern-drive') updateModulePower(warship);
     if (target.id === warship.ship.interceptorLaunch?.targetId) warship.squadron.nextLaunch = null;
     if (target.primary) addHullDamage(state, warship, warship.ship === SCOUT ? 100 : 14);
   }
@@ -772,11 +816,11 @@ function distanceToBox(point, box) {
   return closestSurface.copy(point).clamp(box.min, box.max).distanceTo(point);
 }
 
-export function emsDistance(position, scoutPosition, scoutOrientation, warship, onlineOnly = false) {
-  const { emsBoxes } = shipCollision.get(warship.ship);
+export function emiDistance(position, scoutPosition, scoutOrientation, warship, onlineOnly = false) {
+  const { emiBoxes } = shipCollision.get(warship.ship);
   blastPoint.copy(position).sub(scoutPosition).applyQuaternion(traceOrientation.copy(scoutOrientation).invert());
   let distance = Infinity;
-  for (const box of emsBoxes) {
+  for (const box of emiBoxes) {
     const { id } = box.part;
     if (warship.targetDurability[id] === 0 || (onlineOnly && !moduleOnline(warship, id))) continue;
     distance = Math.min(distance, distanceToBox(blastPoint, box));
@@ -835,7 +879,6 @@ function detonateWarhead(state, warhead = state.warhead, position = state.positi
       if (gap <= warhead.radius) {
         const damage = warhead.shieldDamage * (1 - gap / warhead.radius);
         kind = absorbShieldHit(shield, damage) ? 'shield-overload' : 'shield';
-        warship.attacked = true;
       }
       if (gap < closest) {
         closest = gap;
@@ -852,7 +895,6 @@ function detonateWarhead(state, warhead = state.warhead, position = state.positi
       result.kind = 'detonation';
     }
     if (distance > warhead.radius) continue;
-    warship.attacked = true;
     const { targetBoxes } = collisionFor(warship.ship, warship.bayShutter?.closed);
     addHullDamage(state, warship, blastHullDamage(warhead, distance, warship.ship));
     for (const box of targetBoxes) {
@@ -941,8 +983,8 @@ const moduleDefenses = {
 };
 
 function updateModulePower(warship) {
-  const { scout, ship, moduleSuppression } = warship;
-  scout.driveOnline = !(moduleSuppression['stern-drive'] > 0);
+  const { scout, ship } = warship;
+  scout.driveOnline = moduleOnline(warship, 'stern-drive');
   scout.sensorsOnline = !ship.sensorTargets || ship.sensorTargets.some((id) => moduleOnline(warship, id));
   if (!scout.driveOnline) scout.boosting = false;
   if (!scout.sensorsOnline) {
@@ -952,7 +994,7 @@ function updateModulePower(warship) {
 }
 
 function suppressModule(warship, target) {
-  warship.moduleSuppression[target.id] = EMS_DURATION;
+  warship.moduleSuppression[target.id] = EMI_DURATION;
   if (target.system === 'shield') warship.shield.active = false;
   if (target.system === 'bow-beam') resetDefense(warship.bowDefense);
   const defense = warship[moduleDefenses[target.system]];
@@ -966,9 +1008,9 @@ function suppressModule(warship, target) {
   if (defense.phase !== 'idle' && defense.mounts.length === 0) resetDefense(defense);
 }
 
-function detonateEms(state, point, contact = null, struck = null) {
+function detonateEmi(state, point, contact = null, struck = null) {
   const { warhead, warships, interceptors } = state;
-  const result = makeResult('ems-miss', point.clone());
+  const result = makeResult('emi-miss', point.clone());
   result.blastRadius = warhead.radius;
   const suppressedInterceptors = [];
   for (const interceptor of interceptors) {
@@ -976,15 +1018,15 @@ function detonateEms(state, point, contact = null, struck = null) {
     const shielded = warships.some((warship) => isActiveWarship(warship) && warship.shield?.active &&
       traceShield(point, interceptor.position, warship.scout.position, warship.scout.position, warship.shield.radius) !== null);
     if (shielded) continue;
-    suppressInterceptorBeam(interceptor, EMS_DURATION);
+    suppressInterceptorBeam(interceptor, EMI_DURATION);
     suppressedInterceptors.push(interceptor);
   }
   if (suppressedInterceptors.length) {
-    result.kind = suppressedInterceptors.every((interceptor) => interceptor.guardShip) ? 'ems-guards' : 'ems-interceptors';
+    result.kind = suppressedInterceptors.every((interceptor) => interceptor.guardShip) ? 'emi-guards' : 'emi-interceptors';
     result.suppressedInterceptors = suppressedInterceptors;
   }
   if (contact === 'shield') {
-    result.kind = 'ems-shield';
+    result.kind = 'emi-shield';
     result.warship = struck;
   }
   let blocked = null;
@@ -997,29 +1039,27 @@ function detonateEms(state, point, contact = null, struck = null) {
       if (distanceSquared <= (shield.radius + warhead.radius) ** 2) blocked ??= warship;
       continue;
     }
-    const { emsBoxes } = shipCollision.get(ship);
+    const { emiBoxes } = shipCollision.get(ship);
     blastPoint.copy(point).sub(scout.position).applyQuaternion(traceOrientation.copy(scout.orientation).invert());
     const modules = [];
-    for (const box of emsBoxes) {
+    for (const box of emiBoxes) {
       const target = box.part;
       if (warship.targetDurability[target.id] === 0 || distanceToBox(blastPoint, box) > warhead.radius) continue;
       suppressModule(warship, target);
       modules.push(target.label);
     }
     if (!modules.length) continue;
-    warship.attacked = true;
     updateModulePower(warship);
     suppressedSystems.push({ ship: warship.name, modules });
-    if (contact !== 'shield') result.kind = 'ems-systems';
+    if (contact !== 'shield') result.kind = 'emi-systems';
     result.warship ??= warship;
   }
   if (contact === 'shield') {
-    struck.attacked = true;
-    suppressShield(struck.shield, EMS_DURATION);
+    suppressShield(struck.shield, EMI_DURATION);
   }
   if (suppressedSystems.length) result.suppressedSystems = suppressedSystems;
   if (blocked && !result.warship) {
-    if (!suppressedInterceptors.length) result.kind = 'ems-blocked';
+    if (!suppressedInterceptors.length) result.kind = 'emi-blocked';
     result.warship = blocked;
   }
   return result;
@@ -1092,7 +1132,6 @@ function applyWeaponHit(state, contact, point, amount = 1, round = null, profile
     weapon.hitFlash = .5;
     return;
   }
-  if (contact.warship && !state.school) contact.warship.attacked = true;
   if (contact.shield) {
     const overloaded = absorbShieldHit(contact.warship.shield, (profile.shieldDamage ?? 0) * amount);
     weapon.hitSummary = overloaded ? 'Shield overloaded' : profile.shieldDamage ? 'Shield charge hit' : 'Shield blocked';
@@ -1563,6 +1602,7 @@ function escapeWarships(state, escaping) {
     const { scout } = warship;
     scout.detectedPlayer = false;
     warship.escaped = isCrossingExit(scout.position) ? 'crossed' : 'diverted';
+    warship.latch = null;
     last = warship;
   }
   if (!last) return;
@@ -1742,7 +1782,7 @@ function advanceSquadron(state, warship, elapsed) {
   if (slot === -1) return;
   squadron.nextLaunch -= elapsed;
   while (squadron.nextLaunch <= EPSILON) {
-    if (holdFireForEms(warship, .8 + state.position.distanceTo(scout.position) / 460)) {
+    if (holdFireForEmi(warship, .8 + state.position.distanceTo(scout.position) / 460)) {
       squadron.nextLaunch = 0;
       return;
     }
@@ -1777,69 +1817,28 @@ function advanceInterceptorFire(state, hitPlayerBeam) {
   }
 }
 
-const emsOffset = new Vector3();
-const emsVelocity = new Vector3();
+const emiOffset = new Vector3();
+const emiVelocity = new Vector3();
 
-function updateEmsThreat(state, warship) {
-  warship.emsTimeToPulse = null;
+function updateEmiThreat(state, warship) {
+  warship.emiTimeToPulse = null;
   const { scout, shield } = warship;
-  if (!isActiveWarship(warship) || state.warhead?.id !== 'ems' || !shield || shield.disabled || !moduleOnline(warship, 'shield-generator')) return;
+  if (!isActiveWarship(warship) || state.warhead?.id !== 'emi' || !shield || shield.disabled || !moduleOnline(warship, 'shield-generator')) return;
   const distance = state.position.distanceTo(scout.position);
-  if (scout.detectedPlayer && distance <= EMS_IDENTIFICATION_RANGE) warship.identifiedEms = true;
-  if (!warship.identifiedEms || distance <= shield.radius || shield.suppressed > EPSILON || shield.overloadRemaining > EPSILON) return;
-  const gap = emsDistance(state.position, scout.position, scout.orientation, warship, true) - state.warhead.radius;
+  if (scout.detectedPlayer && distance <= EMI_IDENTIFICATION_RANGE) warship.identifiedEmi = true;
+  if (!warship.identifiedEmi || distance <= shield.radius || shield.suppressed > EPSILON || shield.overloadRemaining > EPSILON) return;
+  const gap = emiDistance(state.position, scout.position, scout.orientation, warship, true) - state.warhead.radius;
   if (!Number.isFinite(gap)) return;
   if (gap <= 0) {
-    warship.emsTimeToPulse = 0;
+    warship.emiTimeToPulse = 0;
     return;
   }
-  emsOffset.subVectors(scout.position, state.position);
-  emsVelocity.subVectors(state.velocity, scout.velocity);
-  const closing = emsOffset.dot(emsVelocity) / distance;
+  emiOffset.subVectors(scout.position, state.position);
+  emiVelocity.subVectors(state.velocity, scout.velocity);
+  const closing = emiOffset.dot(emiVelocity) / distance;
   const acceleration = state.profile.boostThrust / state.mass;
   const speedAtRange = Math.sqrt(closing * closing + 2 * acceleration * gap);
-  warship.emsTimeToPulse = closing >= 0 ? 2 * gap / (speedAtRange + closing) : (speedAtRange - closing) / acceleration;
-}
-
-const withdrawalPoints = [new Vector3(0, 0, WRECK_ZONE_RADIUS + 160)];
-for (const z of [-.45, .15, .65, .9]) {
-  const width = Math.sqrt(1 - z * z);
-  for (let slot = 0; slot < 8; slot++) {
-    const angle = slot * Math.PI / 4;
-    withdrawalPoints.push(new Vector3(width * Math.cos(angle), width * Math.sin(angle), z)
-      .multiplyScalar(WRECK_ZONE_RADIUS + 160));
-  }
-}
-const candidateRoute = new Vector3();
-const threatHeading = new Vector3();
-const cruiseHeading = new Vector3();
-
-function reviewWithdrawal(state, warship, dt) {
-  const { scout, incomingRound } = warship;
-  if (scout.withdrawalDirection) return;
-  warship.incomingExposure = Math.max(0, warship.incomingExposure + (incomingRound ? dt : -dt));
-  if (!scout.driveOnline || (warship.incomingExposure < .9 && !warship.attacked) || warship.nextRouteCheck > state.time) return;
-  warship.nextRouteCheck = state.time + 1;
-  threatHeading.subVectors(state.position, scout.position).normalize();
-  cruiseHeading.copy(scout.velocity).normalize();
-  // Give the planned crossing preference unless a diversion is substantially shorter.
-  let bestCost = distanceToEscape(scout.position) - 900;
-  let exit = null;
-  for (const point of withdrawalPoints) {
-    candidateRoute.subVectors(point, scout.position);
-    const distance = candidateRoute.length();
-    candidateRoute.multiplyScalar(1 / distance);
-    const exposed = Math.max(0, candidateRoute.dot(threatHeading));
-    const courseChange = 1 - candidateRoute.dot(cruiseHeading);
-    const cost = distance + exposed * 2100 + courseChange * 450;
-    if (cost >= bestCost) continue;
-    bestCost = cost;
-    exit = point;
-  }
-  if (!exit) return;
-  scout.withdrawalDirection = exit.clone().sub(scout.position).normalize();
-  scout.withdrawalSpeed = Math.max(1, Math.abs(scout.cruiseVelocityZ)) * 1.12;
-  scout.phase = 'withdraw';
+  warship.emiTimeToPulse = closing >= 0 ? 2 * gap / (speedAtRange + closing) : (speedAtRange - closing) / acceleration;
 }
 
 function advanceWarships(state, dt) {
@@ -1854,15 +1853,18 @@ function advanceWarships(state, dt) {
     updateModulePower(warship);
     warship.incomingRound = scanIncomingRounds(scout, state.rounds, state.debris, state.smoke);
     updateShipTracking(scout, state.position, state.debris, state.smoke, state.torpedoSignature);
-    reviewWithdrawal(state, warship, dt);
     let bowTurnRate = null;
-    if (ship.bowBeam && scout.phase === 'cruise' && !(bowDefense.phase === 'idle' && warship.emsHoldRemaining > 0)) {
+    if (ship.bowBeam && scout.phase === 'cruise' && !(bowDefense.phase === 'idle' && warship.emiHoldRemaining > 0)) {
       const canTurn = scout.detectedPlayer && moduleOnline(warship, ship.bowBeam.targetId) &&
         (bowDefense.phase === 'idle' || bowDefense.phase === 'tracking');
-      bowTurnRate = canTurn ? ship.bowBeam.turnRate : 0;
+      if (canTurn) bowTurnRate = ship.bowBeam.turnRate;
+      else if (bowDefense.phase === 'locked' || bowDefense.phase === 'burst') bowTurnRate = 0;
     }
-    const threatRadius = warship.identifiedEms ? state.warhead.radius : undefined;
-    advanceScout(scout, state.position, state.velocity, dt, warship.incomingRound, bowTurnRate, threatRadius);
+    const threatRadius = warship.identifiedEmi ? state.warhead.radius : undefined;
+    if (warship.latch) removeLatchMotion(scout, warship.latch);
+    advanceScout(scout, state.position, state.velocity, dt, warship.incomingRound,
+      bowTurnRate, threatRadius, warship.latch?.motion);
+    if (warship.latch) projectLatchMotion(warship, dt);
   }
 }
 
@@ -1941,7 +1943,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
       return;
     }
     if (warhead.radius > 0) {
-      state.result = warhead.id === 'ems' ? detonateEms(state, state.position) : detonateWarhead(state);
+      state.result = warhead.id === 'emi' ? detonateEmi(state, state.position) : detonateWarhead(state);
       finishFlight(state);
       return;
     }
@@ -2072,6 +2074,9 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     updateTravel(state);
     for (const interceptor of interceptors) interceptor.position.lerpVectors(interceptor.previousPosition, interceptor.position, fraction);
   }
+  for (const warship of warships) {
+    if (warship.latch && isActiveWarship(warship)) commitLatchMotion(warship, elapsed, fraction);
+  }
   if (braking && state.speed < BRAKE_STOP_SPEED) {
     state.velocity.set(0, 0, 0);
     updateTravel(state);
@@ -2117,8 +2122,8 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   } else if (kind === 'interceptor') {
     const { interceptor } = attack;
     destroyInterceptor(state, interceptor);
-    if (warhead?.id === 'ems') state.result = detonateEms(state, state.position);
-    if (!state.result || state.result.kind === 'ems-miss') {
+    if (warhead?.id === 'emi') state.result = detonateEmi(state, state.position);
+    if (!state.result || state.result.kind === 'emi-miss') {
       const point = interceptor.position.clone().sub(state.position).setLength(TORPEDO_RADIUS).add(state.position);
       state.result = makeResult('interceptor-collision', point);
     }
@@ -2128,12 +2133,11 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     const center = warship.scout.position;
     const point = state.position.clone().sub(center).setLength(warship.shield.radius).add(center);
     state.result = releaseSmoke(state, 'shield', point, warship);
-  } else if (warhead?.id === 'ems' && (kind === 'shield' || kind === 'target' || kind === 'hull')) {
-    state.result = detonateEms(state, state.position, kind, contact.warship);
+  } else if (warhead?.id === 'emi' && (kind === 'shield' || kind === 'target' || kind === 'hull')) {
+    state.result = detonateEmi(state, state.position, kind, contact.warship);
   } else if (kind === 'boundary' || kind === 'shield' || kind === 'debris') {
     state.result = makeResult(kind, state.position.clone());
     if (kind === 'shield') {
-      contact.warship.attacked = true;
       contact.warship.shield.flash = .24;
       state.result.warship = contact.warship;
     }
@@ -2146,6 +2150,8 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     if (gunner || !state.armed) {
       state.result = makeResult('crash', point);
       state.result.warship = warship;
+    } else if (warhead.id === 'latch') {
+      state.result = latchImpact(state, warship, point, contact.box);
     } else {
       state.result = armorPiercingResult(state, warship, point, target);
     }
@@ -2165,7 +2171,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     if (!state.result && state.fuelRemaining === 0) state.result = makeResult('fuel', state.position.clone());
     if (!state.result && !state.school) {
       for (const warship of warships) {
-        updateEmsThreat(state, warship);
+        updateEmiThreat(state, warship);
         const hit = advanceDefense(state, elapsed, traceHull, TORPEDO_RADIUS, warship.incomingRound, warship, hitPlayerBeam);
         if (hit) damagePlayer(state, hit.kind, hit.damage, warship);
         if (state.result) break;

@@ -11,7 +11,7 @@ const SHIP_FLAK_RANGE = 2800;
 const SHIELD_OVERLOAD_DURATION = 30;
 const SHIELD_EPSILON = 1e-8;
 const FIRE_CHECK_INTERVAL = .25;
-const EMS_FIRE_MARGIN = .55;
+const EMI_FIRE_MARGIN = .55;
 const WRECK_LOOKAHEAD = 4.5;
 const WRECK_SCAN_INTERVAL = .15;
 const WRECK_SHOT_INTERVAL = .32;
@@ -61,8 +61,8 @@ const proposedEnd = new Vector3();
 const allyEnd = new Vector3();
 const relativeShotEnd = new Vector3();
 const spreadShots = SCATTER_PATTERN.map(() => new Vector3());
-const emsIntercept = new Vector3();
-const emsShotEnd = new Vector3();
+const emiIntercept = new Vector3();
+const emiShotEnd = new Vector3();
 
 export function addRound(rounds, owner, position, velocity, lifetime) {
   const round = { owner, position: position.clone(), previousPosition: position.clone(), velocity: velocity.clone(), lifetime };
@@ -122,9 +122,9 @@ function unsafeProjectile(flight, shooter, muzzle, velocity, duration, traceHull
   return allyInShotPath(flight, shooter, muzzle, proposedEnd, duration, traceHull, blastRadius);
 }
 
-export function holdFireForEms(warship, timeToStop) {
-  if (warship.emsTimeToPulse === null || timeToStop + EMS_FIRE_MARGIN < warship.emsTimeToPulse) return false;
-  warship.emsHoldRemaining = FIRE_CHECK_INTERVAL + .05;
+export function holdFireForEmi(warship, timeToStop) {
+  if (warship.emiTimeToPulse === null || timeToStop + EMI_FIRE_MARGIN < warship.emiTimeToPulse) return false;
+  warship.emiHoldRemaining = FIRE_CHECK_INTERVAL + .05;
   return true;
 }
 
@@ -133,23 +133,23 @@ function batteryShouldHold(flight, warship, battery, defense, muzzle, lifetime, 
     ? defense.beams.filter((beam) => !beam.damageDealt && defense.mounts.includes(beam.index)).length : defense.mounts.length;
   const salvos = Math.ceil(flight.integrity / count);
   const available = battery.duration ? 1 : defense.phase === 'idle' ? battery.shots : defense.roundsLeft;
-  if (salvos > available) return holdFireForEms(warship, Infinity);
+  if (salvos > available) return holdFireForEmi(warship, Infinity);
 
   sight.subVectors(flight.position, muzzle).addScaledVector(flight.velocity, delay);
   const arrival = battery.speed ? interceptTime(sight, flight.velocity, battery.speed) : 0;
-  if (arrival === null || arrival > lifetime) return holdFireForEms(warship, Infinity);
+  if (arrival === null || arrival > lifetime) return holdFireForEmi(warship, Infinity);
   const time = delay + arrival + (salvos - 1) * (battery.interval ?? 0);
-  if (holdFireForEms(warship, time)) return true;
-  emsIntercept.copy(flight.position).addScaledVector(flight.velocity, delay + arrival);
-  return weaponObstruction(flight, muzzle, emsIntercept, traceHull, warship) !== null && holdFireForEms(warship, Infinity);
+  if (holdFireForEmi(warship, time)) return true;
+  emiIntercept.copy(flight.position).addScaledVector(flight.velocity, delay + arrival);
+  return weaponObstruction(flight, muzzle, emiIntercept, traceHull, warship) !== null && holdFireForEmi(warship, Infinity);
 }
 
-function missesEms(flight, warship, from, velocity, lifetime, padding) {
-  if (warship.emsTimeToPulse === null) return false;
-  const time = Math.min(lifetime, Math.max(0, warship.emsTimeToPulse - EMS_FIRE_MARGIN));
-  emsShotEnd.copy(from).addScaledVector(velocity, time);
-  emsIntercept.copy(flight.position).addScaledVector(flight.velocity, time);
-  return traceMovingSphere(from, emsShotEnd, flight.position, emsIntercept, padding) === null && holdFireForEms(warship, Infinity);
+function missesEmi(flight, warship, from, velocity, lifetime, padding) {
+  if (warship.emiTimeToPulse === null) return false;
+  const time = Math.min(lifetime, Math.max(0, warship.emiTimeToPulse - EMI_FIRE_MARGIN));
+  emiShotEnd.copy(from).addScaledVector(velocity, time);
+  emiIntercept.copy(flight.position).addScaledVector(flight.velocity, time);
+  return traceMovingSphere(from, emiShotEnd, flight.position, emiIntercept, padding) === null && holdFireForEmi(warship, Infinity);
 }
 
 function selectMounts(flight, warship, defense, battery, offsets, limit, traceHull) {
@@ -235,14 +235,14 @@ function advanceBowDefense(flight, warship, dt, traceHull, torpedoRadius, hitPla
     if (bowDefense.timer > 1e-8 || !hasContact || scout.phase !== 'cruise' || offset.dot(bowHeading) < alignment * Math.sqrt(distanceSq)) return false;
   }
 
-  if (warship.emsTimeToPulse !== null) {
+  if (warship.emiTimeToPulse !== null) {
     const phase = bowDefense.phase;
     const delay = phase === 'idle' ? bow.trackingTime + bow.lockTime
       : phase === 'tracking' ? bowDefense.timer + bow.lockTime : phase === 'locked' ? bowDefense.timer : 0;
-    emsIntercept.copy(position).addScaledVector(flight.velocity, delay);
+    emiIntercept.copy(position).addScaledVector(flight.velocity, delay);
     const canStop = flight.integrity <= bow.damage && !bowDefense.beam?.damageDealt &&
-      weaponObstruction(flight, mount, emsIntercept, traceHull, warship) === null;
-    if (holdFireForEms(warship, canStop ? delay : Infinity)) {
+      weaponObstruction(flight, mount, emiIntercept, traceHull, warship) === null;
+    if (holdFireForEmi(warship, canStop ? delay : Infinity)) {
       bowDefense.timer = phase === 'burst' ? bow.cooldown : FIRE_CHECK_INTERVAL;
       bowDefense.phase = 'idle';
       bowDefense.beam = null;
@@ -298,7 +298,7 @@ function advanceBowDefense(flight, warship, dt, traceHull, torpedoRadius, hitPla
   if (beam.warning) return false;
   const hit = hitPlayerBeam ? hitPlayerBeam(flight, beam, bow.radius, 'bow-beam', bow.damage, warship)
     : beamHit(flight, beam, torpedoRadius + bow.radius, false);
-  if (!hit && holdFireForEms(warship, Infinity)) {
+  if (!hit && holdFireForEmi(warship, Infinity)) {
     bowDefense.timer = FIRE_CHECK_INTERVAL;
     bowDefense.phase = 'idle';
     bowDefense.beam = null;
@@ -379,7 +379,7 @@ function advanceBattery(flight, warship, defense, offsets, battery, range, limit
       return;
     }
     worldMount(offsets[defense.mounts[0]], scout, scale);
-    if (warship.emsTimeToPulse !== null && batteryShouldHold(flight, warship, battery, defense, mount, lifetime ?? 0, battery.warning, traceHull)) {
+    if (warship.emiTimeToPulse !== null && batteryShouldHold(flight, warship, battery, defense, mount, lifetime ?? 0, battery.warning, traceHull)) {
       defense.timer = FIRE_CHECK_INTERVAL;
       defense.mounts.length = 0;
       return;
@@ -390,13 +390,13 @@ function advanceBattery(flight, warship, defense, offsets, battery, range, limit
     defense.aim.copy(position).addScaledVector(velocity, battery.warning + flightTime);
     defense.phase = 'tracking';
     defense.timer = battery.warning;
-    defense.roundsLeft = warship.emsTimeToPulse !== null && !battery.duration
+    defense.roundsLeft = warship.emiTimeToPulse !== null && !battery.duration
       ? Math.min(battery.shots, Math.ceil(flight.integrity / defense.mounts.length)) : battery.shots;
     if (battery.trackBurst) lockBurst(flight, defense);
     return;
   }
 
-  if (warship.emsTimeToPulse !== null) {
+  if (warship.emiTimeToPulse !== null) {
     worldMount(offsets[defense.mounts[0]], scout, scale);
     const delay = battery.duration && defense.phase === 'burst' ? 0 : defense.timer;
     if (batteryShouldHold(flight, warship, battery, defense, mount, lifetime ?? 0, delay, traceHull)) {
@@ -442,7 +442,7 @@ function advanceBattery(flight, warship, defense, offsets, battery, range, limit
       aimBeam(flight, beam, direction, range, traceHull, warship);
       const hit = hitPlayerBeam ? hitPlayerBeam(flight, beam, 1.5, 'ship-beam', 1, warship) : beamHit(flight, beam, radius);
       if (hit) hits++;
-      else if (holdFireForEms(warship, Infinity)) defense.beams.splice(index, 1);
+      else if (holdFireForEmi(warship, Infinity)) defense.beams.splice(index, 1);
       if (flight.result) break;
     }
     if (defense.beams.length > 0) {
@@ -464,14 +464,14 @@ function advanceBattery(flight, warship, defense, offsets, battery, range, limit
       for (const [index, [x, y]] of SCATTER_PATTERN.entries()) {
         spreadShots[index].set(x * battery.spread, y * battery.spread, -1).setLength(battery.speed).applyQuaternion(shotOrientation);
       }
-      if (missesEms(flight, warship, mount, spreadShots[0], lifetime, 9.5)) continue;
+      if (missesEmi(flight, warship, mount, spreadShots[0], lifetime, 9.5)) continue;
       if (spreadShots.some((pellet) => unsafeProjectile(flight, warship, mount, pellet, lifetime, traceHull))) continue;
       for (const pellet of spreadShots) addRound(rounds, battery.owner, mount, pellet, lifetime).warship = warship;
     } else {
       const fuseTime = battery.burstRadius ? Math.min(lifetime, sight.length() / battery.speed) : lifetime;
       shot.copy(sight).setLength(battery.speed);
       const padding = battery.burstRadius ?? battery.hitPadding ?? (battery.owner === 'point-defense' ? 5 : 7);
-      if (missesEms(flight, warship, mount, shot, fuseTime, 2.5 + padding)) continue;
+      if (missesEmi(flight, warship, mount, shot, fuseTime, 2.5 + padding)) continue;
       if (unsafeProjectile(flight, warship, mount, shot, fuseTime, traceHull, battery.burstRadius)) continue;
       const round = addRound(rounds, battery.owner, mount, shot, fuseTime);
       round.warship = warship;
@@ -653,7 +653,7 @@ function advanceWreckDefense(flight, warship, traceHull) {
   const threats = predictWreckThreats(flight, warship, traceHull);
   wreckDefense.holdFire = threats.some((threat) => threat.shielded && threat.time <= WRECK_SHIELD_MARGIN);
   if (!threats.length || wreckDefense.holdFire || !scout.sensorsOnline || time < wreckDefense.lastShotAt + WRECK_SHOT_INTERVAL ||
-    (warship.emsTimeToPulse !== null && warship.emsTimeToPulse <= WRECK_SHIELD_MARGIN)) return false;
+    (warship.emiTimeToPulse !== null && warship.emiTimeToPulse <= WRECK_SHIELD_MARGIN)) return false;
 
   const committed = new Map();
   for (const round of flight.rounds) {
@@ -675,7 +675,7 @@ function advanceWreckDefense(flight, warship, traceHull) {
 }
 
 export function advanceDefense(flight, dt, traceHull, torpedoRadius, incomingRound, warship = flight.warships[0], hitPlayerBeam) {
-  warship.emsHoldRemaining = warship.emsTimeToPulse === null ? 0 : Math.max(0, warship.emsHoldRemaining - dt);
+  warship.emiHoldRemaining = warship.emiTimeToPulse === null ? 0 : Math.max(0, warship.emiHoldRemaining - dt);
   if (!isActiveWarship(warship)) return null;
   if (advanceWreckDefense(flight, warship, traceHull) || warship.wreckDefense.holdFire) {
     for (const defense of [warship.defense, warship.flakDefense, warship.scatterDefense, warship.pointDefense, warship.bowDefense, warship.beamDefense]) {
