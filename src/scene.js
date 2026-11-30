@@ -930,30 +930,23 @@ function makeTorpedo() {
   band.position.z = -.72;
   group.add(band);
 
-  const finShape = new THREE.Shape();
-  finShape.moveTo(0, -1.6);
-  finShape.lineTo(.7, -.82);
-  finShape.lineTo(2.8, 2.26);
-  finShape.lineTo(2.8, 3.12);
-  finShape.lineTo(0, 2.75);
-  const finGeometry = new THREE.ExtrudeGeometry(finShape, { depth: .15, steps: 1, bevelEnabled: false });
-  finGeometry.rotateX(Math.PI / 2);
-  const finMaterial = new THREE.MeshStandardMaterial({ color: STEEL, roughness: .73, metalness: .18 });
-  for (let index = 0; index < 4; index++) {
-    const fin = new THREE.Mesh(finGeometry, finMaterial);
-    fin.position.z = 2.15;
-    fin.rotation.z = index * Math.PI / 2 + Math.PI / 4;
-    group.add(fin);
-  }
-
-  const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.4, .9, 8), finMaterial);
-  nozzle.rotation.x = Math.PI / 2;
-  nozzle.position.z = 6.6;
-  group.add(nozzle);
+  const hardware = new THREE.MeshStandardMaterial({ color: STEEL, roughness: .73, metalness: .18 });
+  const engineFace = 7.2;
+  const housingDepth = .78;
+  const housing = new THREE.Mesh(new THREE.CylinderGeometry(1.38, 1.05, housingDepth, 16),
+    new THREE.MeshStandardMaterial({ color: GRAPHITE, roughness: .76, metalness: .22 }));
+  housing.rotation.x = Math.PI / 2;
+  housing.position.z = engineFace - housingDepth / 2;
+  group.add(housing);
+  circle(1.23, STEEL, engineFace + .01, group, 1.08);
+  circle(1.04, 0x285b6d, engineFace + .02, group);
+  circle(.94, 0x99d6e2, engineFace + .03, group, .84);
+  circle(.66, 0x5dabbf, engineFace + .03, group, .56);
+  circle(.46, 0x88c4d0, engineFace + .03, group);
 
   const gunKit = new THREE.Group();
   const singleMuzzle = new THREE.Group();
-  const emitter = new THREE.Mesh(new THREE.CylinderGeometry(.42, .68, 3.4, 8), finMaterial);
+  const emitter = new THREE.Mesh(new THREE.CylinderGeometry(.42, .68, 3.4, 8), hardware);
   emitter.rotation.x = -Math.PI / 2;
   emitter.position.z = -6.3;
   singleMuzzle.add(emitter);
@@ -964,7 +957,7 @@ function makeTorpedo() {
   gunKit.add(singleMuzzle);
   const scatterMuzzle = new THREE.Group();
   scatterMuzzle.position.z = -6.7;
-  const scatterBody = new THREE.Mesh(new THREE.CylinderGeometry(.97, .76, 1.8, 8), finMaterial);
+  const scatterBody = new THREE.Mesh(new THREE.CylinderGeometry(.97, .76, 1.8, 8), hardware);
   scatterBody.rotation.x = -Math.PI / 2;
   scatterMuzzle.add(scatterBody);
   const portGeometry = new THREE.CylinderGeometry(.16, .18, .7, 6);
@@ -985,8 +978,8 @@ function makeTorpedo() {
   gunKit.visible = false;
   group.add(gunKit);
 
-  const plume = new THREE.Mesh(makePlumeGeometry(1.1, 8), exhaust);
-  plume.position.z = 6.95;
+  const plume = new THREE.Mesh(makePlumeGeometry(.84, 8), exhaust);
+  plume.position.z = engineFace + .04;
   plume.scale.z = 2.2;
   group.add(plume);
   const updateRcs = makeRcs(group);
