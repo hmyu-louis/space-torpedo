@@ -2,7 +2,10 @@ import { Box3, Matrix4, Quaternion, Vector3 } from 'three';
 import { ambushApproach } from './ambush.js';
 import { BATTLESHIP_PROFILE, advancePlayerBattleshipWeapons, createPlayerBattleship } from './battleship.js';
 import { nearestBoxFace, segmentBoxFraction } from './collision.js';
-import { addShipDebris, advanceDebris, bounceDebris, createDebrisField, deflectGentleContact, hitDebris, randomAmbientDrift, traceDebris } from './debris.js';
+import { addShipDebris, advanceDebris, advanceDebrisOrientation, bounceDebris, createDebrisField, createSchoolDebris,
+  deflectGentleContact, hitDebris, randomAmbientDrift, randomAmbientTumble, traceDebris } from './debris.js';
+import { FLIGHT_SCHOOL, PRACTICE_DRONE_VELOCITY, SCHOOL_TARGETS, TRAINING_DRONE, TRAINING_HULK,
+  advancePracticeTarget, createSchoolDrill } from './flight-school.js';
 import { SCATTER_PATTERN, absorbShieldHit, addRound, advanceDefense, advanceInterceptorBeam, advanceShield, createDefense, createShield, disableShield,
   holdFireForEms, openShieldForFire, resetDefense, suppressShield } from './combat.js';
 import { INTERCEPTOR_BEAM_RANGE, SCREEN_RADIUS, advanceInterceptors, createInterceptorWing, fireInterceptorDefenseBeam, interceptorCanIntercept,
@@ -13,7 +16,8 @@ import { RCS_JETS, rcsFuelRate, resolveRcs } from './rcs.js';
 import { BATTLESHIP, CARRIER, CRUISER, FRIGATE, SCOUT, isActiveWarship, isEmsModule, moduleOnline } from './ships.js';
 import { advanceScout, createScout, scanIncomingRounds, updateShipTracking } from './scout.js';
 import { SMOKE_RADIUS, advanceSmoke, createSmokeCloud, smokeObscures, smokeShieldDrain } from './smoke.js';
-import { WRECK_ZONE_RADIUS } from './wreck-zone.js';
+import { MAX_TORPEDO_DEPLOYMENT_RANGE, SILENT_DETECTION_RANGE, WRECK_ZONE_RADIUS,
+  distanceToEscape, isCrossingExit } from './wreck-zone.js';
 
 export { RCS_JETS, SCOUT };
 
@@ -94,6 +98,7 @@ export function getTorpedoConfiguration(id) {
 }
 
 export const MISSIONS = {
+  [FLIGHT_SCHOOL.id]: FLIGHT_SCHOOL,
   'listening-post': {
     id: 'listening-post',
     title: 'Listening Post',
@@ -202,13 +207,13 @@ export const MISSIONS = {
     ship: CARRIER,
     formation: [
       { ship: CARRIER, name: 'Carrier', offset: [0, 0, 0], speed: 32 },
-      { ship: BATTLESHIP, name: 'Battleship', offset: [0, 140, -1900], speed: 32 },
+      { ship: BATTLESHIP, name: 'Battleship', offset: [0, 1650, -1900], speed: 32 },
       { ship: CRUISER, name: 'Cruiser 1', offset: [-1880, 310, -700], speed: 32 },
       { ship: CRUISER, name: 'Cruiser 2', offset: [1880, -310, -700], speed: 32 },
-      { ship: FRIGATE, name: 'Frigate 1', offset: [-1320, 600, -2280], speed: 32 },
-      { ship: FRIGATE, name: 'Frigate 2', offset: [1320, -600, -2280], speed: 32 },
-      { ship: FRIGATE, name: 'Frigate 3', offset: [-1550, -500, 1370], speed: 32 },
-      { ship: FRIGATE, name: 'Frigate 4', offset: [1550, 500, 1370], speed: 32 },
+      { ship: FRIGATE, name: 'Frigate 1', offset: [-1320, 1450, -2280], speed: 32 },
+      { ship: FRIGATE, name: 'Frigate 2', offset: [1320, -1450, -2280], speed: 32 },
+      { ship: FRIGATE, name: 'Frigate 3', offset: [-1550, -850, 1370], speed: 32 },
+      { ship: FRIGATE, name: 'Frigate 4', offset: [1550, 850, 1370], speed: 32 },
     ],
     formationLabel: 'warships',
     clearTitle: 'Grand Fleet neutralized',
@@ -249,7 +254,7 @@ function collisionBounds(boxes) {
   return bounds;
 }
 
-const shipCollision = new Map([SCOUT, FRIGATE, CARRIER, CRUISER, BATTLESHIP].map((ship) => {
+const shipCollision = new Map([SCOUT, FRIGATE, CARRIER, CRUISER, BATTLESHIP, TRAINING_HULK, TRAINING_DRONE].map((ship) => {
   const scale = ship.scale ?? 1;
   const hullBoxes = ship.hull.map((part) => collisionBox(part, scale));
   const targetBoxes = ship.targets.map((part) => collisionBox(part, scale));
@@ -358,8 +363,9 @@ export function createAmbushRun(missionId) {
 export function launchAmbushTorpedo(run, configurationId) {
   const previous = run.flight;
   if (previous && (!previous.result || !previous.warships.some(isActiveWarship))) return null;
-  run.flight = createFlight(configurationId, run.missionId, previous);
-  return run.flight;
+  const next = createFlight(configurationId, run.missionId, previous);
+  if (next) run.flight = next;
+  return next;
 }
 
 export function abandonFlight(state) {
@@ -368,10 +374,15 @@ export function abandonFlight(state) {
   finishFlight(state);
 }
 
-function createWarship(ship, speed, offset, name, entryZ) {
+function createWarship(ship, speed, offset, name, entrySetback) {
   const scout = createScout(speed, ship);
   scout.position.fromArray(offset);
-  scout.position.z += entryZ;
+  if (entrySetback !== null) {
+    const clearance = Math.max(shipCollision.get(ship).hullRadius, ship.shield?.radius ?? 0) + 65;
+    const entryRadius = WRECK_ZONE_RADIUS - clearance;
+    const { x, y } = scout.position;
+    scout.position.z = Math.sqrt(Math.max(0, entryRadius ** 2 - x ** 2 - y ** 2)) - entrySetback;
+  }
   scout.previousPosition.copy(scout.position);
   scout.patrolCenter.set(scout.position.x, scout.position.y, 0);
   return {
@@ -396,7 +407,10 @@ function createWarship(ship, speed, offset, name, entryZ) {
     scoutDamage: 0,
     launchHullDamage: 0,
     defeated: false,
-    escaped: false,
+    escaped: null,
+    attacked: false,
+    incomingExposure: 0,
+    nextRouteCheck: 0,
   };
 }
 
@@ -405,69 +419,95 @@ function ambushPosition(origin, warships, debris, interceptors, velocity, bounda
   const driftEnd = new Vector3();
   const center = deploymentDistance ? origin : WRECK_CENTER;
   const limit = deploymentDistance ? boundaryRadius - 1 : WRECK_ZONE_RADIUS - 1;
-  const blocked = () => position.lengthSq() > limit ** 2 ||
-    traceDebris(debris, position, driftEnd.copy(position).add(velocity), clearance, 0, 1) ||
-    interceptors.some(({ position: center, radius }) => position.distanceToSquared(center) <= (radius + clearance) ** 2) ||
-    warships.some((warship) => {
-      if (!isActiveWarship(warship)) return false;
-      const { shield, scout } = warship;
-      if (shield && !shield.disabled && position.distanceToSquared(scout.position) <= (shield.radius + clearance) ** 2) return true;
-      return traceWarship(warship, position, position, false, clearance, 1) !== null;
-    });
-  for (let attempt = 0; attempt < 24; attempt++) {
+  const activeWarships = warships.filter(isActiveWarship);
+  const blocked = () => {
+    if (position.lengthSq() > limit ** 2) return true;
+    if (!deploymentDistance) {
+      let nearest = Infinity;
+      for (const { scout } of activeWarships) nearest = Math.min(nearest, position.distanceToSquared(scout.position));
+      if (nearest <= SILENT_DETECTION_RANGE ** 2 || nearest > MAX_TORPEDO_DEPLOYMENT_RANGE ** 2) return true;
+    }
+    return traceDebris(debris, position, driftEnd.copy(position).add(velocity), clearance, 0, 1) ||
+      interceptors.some(({ position: center, radius }) => position.distanceToSquared(center) <= (radius + clearance) ** 2) ||
+      activeWarships.some((warship) => {
+        const { shield, scout } = warship;
+        if (shield && !shield.disabled && position.distanceToSquared(scout.position) <= (shield.radius + clearance) ** 2) return true;
+        return traceWarship(warship, position, position, false, clearance, 1) !== null;
+      });
+  };
+  for (let attempt = 0; attempt < 48; attempt++) {
     position.randomDirection().multiplyScalar(deploymentDistance ?? limit * Math.cbrt(Math.random())).add(center);
     if (!blocked()) return position;
   }
-  // Spread fallback points around the outer sphere if every random draw is occupied.
-  const radius = deploymentDistance ?? limit - 1;
+  // Sample several depths so an eligible opening can be found between fleet and wreckage.
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-  for (let index = 0; ; index++) {
+  for (let index = 0; index < 768; index++) {
+    const radius = deploymentDistance ?? limit * Math.cbrt(((index % 11) + .5) / 11);
     const y = 1 - 2 * ((index * (Math.sqrt(2) - 1)) % 1);
     const horizontal = Math.sqrt(1 - y * y);
     position.set(horizontal * Math.cos(index * goldenAngle), y, horizontal * Math.sin(index * goldenAngle))
       .multiplyScalar(radius).add(center);
     if (!blocked()) return position;
   }
+  return null;
 }
 
-export function createFlight(configurationId, missionId = 'listening-post', previous = null) {
-  const profile = getTorpedoConfiguration(configurationId);
+export function createSchoolFlight(drillIndex = 0) {
+  return createFlight('cannon', FLIGHT_SCHOOL.id, null, drillIndex);
+}
+
+export function createFlight(configurationId, missionId = 'listening-post', previous = null, drillIndex = 0) {
+  const mission = Object.hasOwn(MISSIONS, missionId) ? MISSIONS[missionId] : MISSIONS['listening-post'];
+  const school = mission === FLIGHT_SCHOOL ? createSchoolDrill(drillIndex) : null;
+  const profile = getTorpedoConfiguration(school ? 'cannon' : configurationId);
   const gunner = Boolean(profile.weapon);
   const playerShip = profile.ship;
   const warhead = gunner ? null : profile;
-  const mission = Object.hasOwn(MISSIONS, missionId) ? MISSIONS[missionId] : MISSIONS['listening-post'];
   const ship = mission.ship ?? SCOUT;
-  const formation = mission.formation ?? [{ ship, name: ship.name, offset: [0, 0, 0], speed: mission.scoutSpeed }];
-  const entryZ = ship === SCOUT ? 2200 : 4800;
-  const warships = previous?.warships ?? formation.map(({ ship, speed, offset, name }) => createWarship(ship, speed, offset, name, entryZ));
+  const formation = school ? SCHOOL_TARGETS : mission.formation ?? [{ ship, name: ship.name,
+    offset: [0, 0, 0], speed: mission.scoutSpeed ?? 0 }];
+  const rearOffset = Math.max(...formation.map(({ offset }) => offset[2]));
+  const warships = previous?.warships ?? formation.map(({ ship, speed, offset, name = ship.name }) =>
+    createWarship(ship, speed, offset, name, school ? null : (rearOffset - offset[2]) * .12));
   const lead = warships[0];
   const scout = lead.scout;
+  if (school) {
+    const drone = warships.find(({ ship }) => ship === TRAINING_DRONE).scout;
+    drone.velocity.copy(PRACTICE_DRONE_VELOCITY);
+    drone.previousVelocity.copy(drone.velocity);
+  }
   const anchor = warships.find(isActiveWarship) ?? lead;
   const interceptors = previous?.interceptors ?? createInterceptorWing(warships);
   const velocity = new Vector3();
-  if (!playerShip) randomAmbientDrift(velocity);
-  const position = ambushPosition(anchor.scout.position, warships, previous?.debris ?? [], interceptors, velocity,
+  const angularVelocity = new Vector3();
+  if (!playerShip && !school) {
+    randomAmbientDrift(velocity);
+    randomAmbientTumble(angularVelocity);
+  }
+  const position = school ? school.checkpoint.clone() : ambushPosition(anchor.scout.position, warships, previous?.debris ?? [], interceptors, velocity,
     mission.boundaryRadius, playerShip?.shield?.radius, profile.deploymentDistance);
+  if (!position) return null;
   const clearance = playerShip ? 1250 : mission.formation ? 1150 : 420;
-  const debris = previous?.debris ?? createDebrisField(position, Math.random, clearance).filter((piece) => {
+  const debris = previous?.debris ?? (school ? createSchoolDebris() : createDebrisField(position, Math.random, clearance).filter((piece) => {
     if (warships.some(({ scout: pose, shield, ship, bayShutter }) => shield
       ? pose.position.distanceToSquared(piece.position) < (piece.radius + shield.radius) ** 2
       : traceHull(piece.position, piece.position, piece.radius, pose.position, pose.orientation, ship, bayShutter?.closed) !== null)) return false;
     const obstacle = [piece];
     return !interceptors.some(({ position, radius }) => traceDebris(obstacle, position, position, radius));
-  });
+  }));
   const launchOffset = position.clone().sub(anchor.scout.position);
   const ambushDistance = launchOffset.length();
   const ambush = ambushApproach(launchOffset.applyQuaternion(anchor.scout.orientation.clone().invert()));
-  const aim = playerShip ? anchor.scout.position : new Vector3().randomDirection().add(position);
-  const orientation = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(position, aim, WORLD_UP));
+  const orientation = school?.checkpointOrientation.clone() ?? (playerShip
+    ? new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(position, anchor.scout.position, WORLD_UP))
+    : new Quaternion().random());
   const state = {
     position,
     previousPosition: position.clone(),
     orientation,
     previousOrientation: orientation.clone(),
     velocity,
-    angularVelocity: new Vector3(),
+    angularVelocity,
     rcsLevels: new Float32Array(RCS_JETS.length),
     travel: new Vector3(),
     speed: 0,
@@ -518,6 +558,8 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     armed: false,
     warships,
     mission,
+    school,
+    torpedoSignature: school || playerShip ? null : 'silent',
     ship,
     ambush,
     ambushDistance,
@@ -561,16 +603,25 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     }
     warship.pointDefense.interceptBolt = null;
     const pose = warship.scout;
+    pose.detectedPlayer = pose.detectedIncomingFire = false;
+    warship.incomingRound = null;
+    warship.incomingExposure = 0;
     pose.previousPosition.copy(pose.position);
     pose.previousVelocity.copy(pose.velocity);
     pose.previousOrientation.copy(pose.orientation);
   }
   if (previous) {
-    for (const piece of state.debris) piece.previousPosition.copy(piece.position);
+    for (const piece of state.debris) {
+      piece.previousPosition.copy(piece.position);
+      piece.previousOrientation.copy(piece.orientation);
+      piece.stepDuration = piece.bounceStepDuration = 0;
+    }
     for (const interceptor of state.interceptors) {
       interceptor.previousPosition.copy(interceptor.position);
       interceptor.previousDirection.copy(interceptor.direction);
       resetInterceptorBeam(interceptor);
+      interceptor.contact = null;
+      interceptor.contactRemaining = 0;
     }
   }
   return state;
@@ -655,6 +706,7 @@ function scoreWin(state, result) {
 }
 
 function armorPiercingResult(state, warship, point, target) {
+  warship.attacked = true;
   const result = makeResult(target ? 'target' : 'hull', point, target?.id);
   result.warship = warship;
   const impactSpeed = state.velocity.distanceTo(warship.scout.velocity);
@@ -682,8 +734,8 @@ function sinkWarship(state, warship) {
   addBreakup(state, center, hullSize.length() * .5, velocity.clone());
 }
 
-function damageDebris(state, piece, velocity) {
-  const outcome = hitDebris(state.debris, piece, velocity);
+function damageDebris(state, piece, velocity, point) {
+  const outcome = hitDebris(state.debris, piece, velocity, point);
   if (piece.hitsLeft === 0) addBreakup(state, piece.position.clone(), piece.radius, piece.velocity.clone());
   return outcome;
 }
@@ -783,6 +835,7 @@ function detonateWarhead(state, warhead = state.warhead, position = state.positi
       if (gap <= warhead.radius) {
         const damage = warhead.shieldDamage * (1 - gap / warhead.radius);
         kind = absorbShieldHit(shield, damage) ? 'shield-overload' : 'shield';
+        warship.attacked = true;
       }
       if (gap < closest) {
         closest = gap;
@@ -799,6 +852,7 @@ function detonateWarhead(state, warhead = state.warhead, position = state.positi
       result.kind = 'detonation';
     }
     if (distance > warhead.radius) continue;
+    warship.attacked = true;
     const { targetBoxes } = collisionFor(warship.ship, warship.bayShutter?.closed);
     addHullDamage(state, warship, blastHullDamage(warhead, distance, warship.ship));
     for (const box of targetBoxes) {
@@ -953,12 +1007,16 @@ function detonateEms(state, point, contact = null, struck = null) {
       modules.push(target.label);
     }
     if (!modules.length) continue;
+    warship.attacked = true;
     updateModulePower(warship);
     suppressedSystems.push({ ship: warship.name, modules });
     if (contact !== 'shield') result.kind = 'ems-systems';
     result.warship ??= warship;
   }
-  if (contact === 'shield') suppressShield(struck.shield, EMS_DURATION);
+  if (contact === 'shield') {
+    struck.attacked = true;
+    suppressShield(struck.shield, EMS_DURATION);
+  }
   if (suppressedSystems.length) result.suppressedSystems = suppressedSystems;
   if (blocked && !result.warship) {
     if (!suppressedInterceptors.length) result.kind = 'ems-blocked';
@@ -1023,16 +1081,18 @@ function traceWeapon(state, from, to, moving, interceptorPadding = 3, stepFracti
 }
 
 function applyWeaponHit(state, contact, point, amount = 1, round = null, profile = state.weapon.profile) {
+  if (state.school && contact.warship && contact.warship.ship !== state.school.target) return;
   const { weapon } = state;
   weapon.hits++;
   weapon.hitFlash = .23;
   weapon.hitSummary = '';
   if (contact.piece) {
     weapon.hitSummary = round && profile.id === 'cannon'
-      ? damageDebris(state, contact.piece, round.velocity) : 'Wreckage blocked shot';
+      ? damageDebris(state, contact.piece, round.velocity, point) : 'Wreckage blocked shot';
     weapon.hitFlash = .5;
     return;
   }
+  if (contact.warship && !state.school) contact.warship.attacked = true;
   if (contact.shield) {
     const overloaded = absorbShieldHit(contact.warship.shield, (profile.shieldDamage ?? 0) * amount);
     weapon.hitSummary = overloaded ? 'Shield overloaded' : profile.shieldDamage ? 'Shield charge hit' : 'Shield blocked';
@@ -1064,9 +1124,11 @@ function applyWeaponHit(state, contact, point, amount = 1, round = null, profile
   if (!warship.defeated) return;
   weapon.hitSummary = `${warship.name} destroyed`;
   weapon.hitFlash = .85;
-  if (!state.warships.some(isActiveWarship)) {
+  const schoolComplete = state.school && warship.ship === TRAINING_DRONE;
+  if (schoolComplete || !state.warships.some(isActiveWarship)) {
     state.result = makeResult(target ? 'target' : 'hull', point.clone(), target?.id);
     state.result.warship = warship;
+    if (schoolComplete) state.result.success = true;
   }
 }
 
@@ -1188,6 +1250,12 @@ function advanceWeapon(state, fire, elapsed) {
   weapon.recoil = Math.max(0, weapon.recoil - elapsed / RECOIL_FLASH);
   const { profile } = weapon;
   if (!fire || weapon.cooldown > EPSILON || state.fuelRemaining < profile.fuelPerShot) return;
+  if (state.torpedoSignature === 'silent') {
+    state.torpedoSignature = 'exposed';
+    for (const warship of state.warships) {
+      if (isActiveWarship(warship)) updateShipTracking(warship.scout, state.position, state.debris, state.smoke, state.torpedoSignature);
+    }
+  }
   // The projectile's recoil and the forward RCS counter-impulse cancel in the same step.
   state.fuelRemaining -= profile.fuelPerShot;
   state.mass = state.dryMass + state.fuelRemaining;
@@ -1440,7 +1508,9 @@ function advanceRounds(state, dt) {
       }
       if (blockedAt !== null) {
         if (coverFirst) {
-          if (round.owner === 'scout' || round.owner === 'heavy-cannon' || round.wreckTarget) damageDebris(state, cover.piece, round.velocity);
+          if (round.owner === 'scout' || round.owner === 'heavy-cannon' || round.wreckTarget) {
+            damageDebris(state, cover.piece, round.velocity, round.position.lerp(roundEnd, cover.fraction));
+          }
         } else if (friendlyContact) {
           applyFriendlyFire(state, round, friendlyContact);
         }
@@ -1492,7 +1562,7 @@ function escapeWarships(state, escaping) {
     if (!isActiveWarship(warship)) continue;
     const { scout } = warship;
     scout.detectedPlayer = false;
-    warship.escaped = true;
+    warship.escaped = isCrossingExit(scout.position) ? 'crossed' : 'diverted';
     last = warship;
   }
   if (!last) return;
@@ -1562,6 +1632,8 @@ function resolveDebrisImpact(state, contact, dt) {
   debrisCenter.lerpVectors(scout.previousPosition, scout.position, fraction);
   debrisSurfaceVelocity.subVectors(scout.position, scout.previousPosition);
   piece.position.lerp(piece.previousPosition, 1 - fraction);
+  piece.orientation.copy(piece.previousOrientation);
+  advanceDebrisOrientation(piece, dt * fraction);
 
   if (shielded) {
     debrisSurfaceVelocity.divideScalar(dt);
@@ -1575,10 +1647,12 @@ function resolveDebrisImpact(state, contact, dt) {
     placeDebrisOnHull(piece, scout, box, fraction, dt);
   }
 
-  const strength = bounceDebris(piece, debrisNormal, debrisSurfaceVelocity, shielded);
-  piece.position.addScaledVector(piece.velocity, dt * (1 - fraction));
-  piece.bounceStepDuration = dt;
   const repeated = fraction === 0 && piece.impactShip === warship && piece.impactShielded === shielded;
+  const strength = bounceDebris(piece, debrisNormal, debrisSurfaceVelocity, shielded, repeated);
+  const remaining = dt * (1 - fraction);
+  piece.position.addScaledVector(piece.velocity, remaining);
+  advanceDebrisOrientation(piece, remaining);
+  piece.bounceStepDuration = dt;
   piece.impactShip = warship;
   piece.impactShielded = shielded;
   if (repeated) return;
@@ -1644,7 +1718,8 @@ function finishFlight(state) {
     if (amount > 0) result.damage.push(damageRecord(target, amount));
   }
   result.ambushEnded = !warships.some(isActiveWarship);
-  if (result.ambushEnded && warships.every((enemy) => enemy.defeated)) scoreWin(state, result);
+  result.partialVictory = result.ambushEnded && warships.some(({ escaped }) => escaped === 'diverted');
+  if (!state.school && result.ambushEnded && warships.every((enemy) => enemy.defeated)) scoreWin(state, result);
   state.rcsLevels.fill(0);
   state.boostLevel = 0;
   state.rcsBurning = false;
@@ -1726,13 +1801,60 @@ function updateEmsThreat(state, warship) {
   warship.emsTimeToPulse = closing >= 0 ? 2 * gap / (speedAtRange + closing) : (speedAtRange - closing) / acceleration;
 }
 
+const withdrawalPoints = [new Vector3(0, 0, WRECK_ZONE_RADIUS + 160)];
+for (const z of [-.45, .15, .65, .9]) {
+  const width = Math.sqrt(1 - z * z);
+  for (let slot = 0; slot < 8; slot++) {
+    const angle = slot * Math.PI / 4;
+    withdrawalPoints.push(new Vector3(width * Math.cos(angle), width * Math.sin(angle), z)
+      .multiplyScalar(WRECK_ZONE_RADIUS + 160));
+  }
+}
+const candidateRoute = new Vector3();
+const threatHeading = new Vector3();
+const cruiseHeading = new Vector3();
+
+function reviewWithdrawal(state, warship, dt) {
+  const { scout, incomingRound } = warship;
+  if (scout.withdrawalDirection) return;
+  warship.incomingExposure = Math.max(0, warship.incomingExposure + (incomingRound ? dt : -dt));
+  if (!scout.driveOnline || (warship.incomingExposure < .9 && !warship.attacked) || warship.nextRouteCheck > state.time) return;
+  warship.nextRouteCheck = state.time + 1;
+  threatHeading.subVectors(state.position, scout.position).normalize();
+  cruiseHeading.copy(scout.velocity).normalize();
+  // Give the planned crossing preference unless a diversion is substantially shorter.
+  let bestCost = distanceToEscape(scout.position) - 900;
+  let exit = null;
+  for (const point of withdrawalPoints) {
+    candidateRoute.subVectors(point, scout.position);
+    const distance = candidateRoute.length();
+    candidateRoute.multiplyScalar(1 / distance);
+    const exposed = Math.max(0, candidateRoute.dot(threatHeading));
+    const courseChange = 1 - candidateRoute.dot(cruiseHeading);
+    const cost = distance + exposed * 2100 + courseChange * 450;
+    if (cost >= bestCost) continue;
+    bestCost = cost;
+    exit = point;
+  }
+  if (!exit) return;
+  scout.withdrawalDirection = exit.clone().sub(scout.position).normalize();
+  scout.withdrawalSpeed = Math.max(1, Math.abs(scout.cruiseVelocityZ)) * 1.12;
+  scout.phase = 'withdraw';
+}
+
 function advanceWarships(state, dt) {
+  if (state.school) {
+    const drone = state.warships.find(({ ship }) => ship === TRAINING_DRONE);
+    if (isActiveWarship(drone)) advancePracticeTarget(drone.scout, dt);
+    return;
+  }
   for (const warship of state.warships) {
     if (!isActiveWarship(warship)) continue;
     const { scout, ship, bowDefense } = warship;
     updateModulePower(warship);
     warship.incomingRound = scanIncomingRounds(scout, state.rounds, state.debris, state.smoke);
-    updateShipTracking(scout, state.position, state.debris, state.smoke);
+    updateShipTracking(scout, state.position, state.debris, state.smoke, state.torpedoSignature);
+    reviewWithdrawal(state, warship, dt);
     let bowTurnRate = null;
     if (ship.bowBeam && scout.phase === 'cruise' && !(bowDefense.phase === 'idle' && warship.emsHoldRemaining > 0)) {
       const canTurn = scout.detectedPlayer && moduleOnline(warship, ship.bowBeam.targetId) &&
@@ -1806,6 +1928,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   }
   if (dt <= 0) return;
   if (input.fire && warhead) {
+    if (warhead.radius > 0) state.torpedoSignature = 'exposed';
     if (warhead.id === 'mine') {
       deployMinefield(state.mines, state.position, state.orientation, state.velocity, state.time);
       state.result = makeResult('mine-deployed', state.position.clone());
@@ -1826,7 +1949,8 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   }
 
   state.mass = dryMass + state.fuelRemaining;
-  const weaponFlow = input.fire ? (state.weapon?.profile.fuelFlow ?? 0) : 0;
+  const fireWeapon = input.fire && (!state.school || Boolean(state.school.target));
+  const weaponFlow = fireWeapon ? (state.weapon?.profile.fuelFlow ?? 0) : 0;
   const rcsFuel = profile.rcsFuelPerLevel ?? RCS_FUEL_PER_LEVEL;
   const braking = Boolean(input.brake);
   if (braking) {
@@ -1836,12 +1960,22 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     brakeAcceleration.copy(state.velocity).multiplyScalar(-1 / (state.mass * maximumImpulse))
       .applyQuaternion(sampleOrientation.copy(state.orientation).invert());
   }
-  resolveRcs(state.rcsLevels, state.angularVelocity, input, dt,
-    rcsAcceleration, angularAcceleration, state.mass, profile, braking ? brakeAcceleration : null);
+  const piloting = state.torpedoSignature !== 'silent' || boostLevel || weaponFlow > 0 ||
+    input.pitch || input.yaw || input.roll || input.strafe || input.lift || input.reverse || braking;
+  if (piloting) {
+    resolveRcs(state.rcsLevels, state.angularVelocity, input, dt,
+      rcsAcceleration, angularAcceleration, state.mass, profile, braking ? brakeAcceleration : null);
+  } else {
+    // Silent drift includes passive tumble. A flight command enables the rate controller.
+    state.rcsLevels.fill(0);
+    rcsAcceleration.set(0, 0, 0);
+    angularAcceleration.set(0, 0, 0);
+  }
   const rcsFlow = rcsFuelRate(state.rcsLevels) * rcsFuel;
   const thrust = profile.boostThrust * boostLevel;
   const mainFlow = profile.fuelMass / profile.boostReserve * boostLevel;
   const fuelRate = mainFlow + rcsFlow + weaponFlow;
+  if (state.torpedoSignature === 'silent' && (mainFlow > 0 || rcsFlow > 0 || weaponFlow > 0)) state.torpedoSignature = 'exposed';
   const timeToEmpty = fuelRate > 0 ? state.fuelRemaining / fuelRate : Infinity;
   const stepTime = Math.min(dt, timeToEmpty);
   state.previousPosition.copy(state.position);
@@ -1858,7 +1992,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
         bayShutter.remaining += bayShutter.closed ? ship.bayShutter.closedTime : ship.bayShutter.openTime;
       }
     }
-    updateShipTracking(scout, state.position, debris, state.smoke);
+    if (!state.school) updateShipTracking(scout, state.position, debris, state.smoke, state.torpedoSignature);
   }
   advanceInterceptors(state, stepTime, traceHull, traceScoutHullMotion);
 
@@ -1955,7 +2089,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
       flakBursts[index].remaining -= elapsed;
       if (flakBursts[index].remaining <= 0) flakBursts.splice(index, 1);
     }
-    if (debris.length) resolveDebrisImpacts(state, elapsed);
+    if (debris.length && !state.school) resolveDebrisImpacts(state, elapsed);
     if (kind === 'debris' && cover.piece.bounceStepDuration) {
       debrisContact = traceDebris(debris, state.previousPosition, state.position, TORPEDO_RADIUS, -elapsed, 0);
       if (!debrisContact) {
@@ -1970,7 +2104,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     return;
   }
 
-  if (kind === 'debris' && deflectGentleContact(state.position, state.velocity, debrisContact.piece, TORPEDO_RADIUS)) {
+  if (kind === 'debris' && deflectGentleContact(state, debrisContact.piece, TORPEDO_RADIUS)) {
     kind = null;
     resumeStep = true;
     state.lastDebrisBumpAt = state.time;
@@ -1999,6 +2133,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   } else if (kind === 'boundary' || kind === 'shield' || kind === 'debris') {
     state.result = makeResult(kind, state.position.clone());
     if (kind === 'shield') {
+      contact.warship.attacked = true;
       contact.warship.shield.flash = .24;
       state.result.warship = contact.warship;
     }
@@ -2018,7 +2153,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   if (!state.result && elapsed > EPSILON) {
     advanceRounds(state, elapsed);
     if (!state.result && capital) advancePlayerBattleshipWeapons(state, input, elapsed, traceHull, traceWeapon, applyWeaponHit);
-    else if (!state.result && gunner) advanceWeapon(state, input.fire, elapsed);
+    else if (!state.result && gunner) advanceWeapon(state, fireWeapon, elapsed);
   }
   if (!state.result && kind === 'escape') escapeWarships(state, escape.ships);
   if (!state.result && elapsed > EPSILON) {
@@ -2028,7 +2163,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
       advanceInterceptorFire(state, hitPlayerBeam);
     }
     if (!state.result && state.fuelRemaining === 0) state.result = makeResult('fuel', state.position.clone());
-    if (!state.result) {
+    if (!state.result && !state.school) {
       for (const warship of warships) {
         updateEmsThreat(state, warship);
         const hit = advanceDefense(state, elapsed, traceHull, TORPEDO_RADIUS, warship.incomingRound, warship, hitPlayerBeam);

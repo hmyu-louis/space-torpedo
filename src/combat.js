@@ -339,7 +339,8 @@ function advanceBattery(flight, warship, defense, offsets, battery, range, limit
   const { position, velocity, rounds } = flight;
   const scale = ship.scale ?? 1;
   const lifetime = battery.burstRadius ? range / battery.speed : battery.lifetime;
-  const hasContact = scout.obscuredBySmoke ? defense.phase === 'burst' : !needsContact || scout.detectedPlayer;
+  const hasContact = scout.obscuredBySmoke ? defense.phase === 'burst'
+    : scout.detectedPlayer || (!needsContact && flight.torpedoSignature !== 'silent');
   const inRange = !scout.coveredByDebris && hasContact &&
     scout.position.distanceToSquared(position) <= range ** 2;
   defense.timer = Math.max(0, defense.timer - dt);

@@ -517,6 +517,8 @@ kbd {
 #flight-mines { color: #d9ef83; }
 #flight-escape { color: var(--cyan); }
 #flight-escape[data-state='near'] { color: var(--danger); }
+#flight-signature[data-state='silent'] { color: var(--cyan); }
+#flight-signature[data-state='tracked'] { color: var(--danger); }
 #flight-ems-systems { color: var(--lead); }
 #flight-ems-guards { color: #9fc2ff; }
 #flight-bay { color: #ffc678; }
@@ -788,6 +790,7 @@ kbd {
 .marker-fleet, .marker-threat { width: 24px; height: 24px; }
 .marker-fleet { color: var(--cyan); opacity: .68; }
 .marker-fleet.is-tracked { z-index: 1; opacity: 1; }
+.marker-fleet.marker-school-lead { color: #ffbf86; --label-y: -20px; }
 .marker-threat { color: var(--danger); }
 .marker-threat[data-phase='beam-charge'] { color: #ffad89; }
 .marker-threat[data-phase='beam-fire'] { filter: drop-shadow(0 0 4px #e34c44); }

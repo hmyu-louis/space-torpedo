@@ -24,7 +24,11 @@
           <fieldset class="garage-switch mission-switch">
             <legend class="visually-hidden">Choose a mission</legend>
             <label class="switch-choice">
-              <input class="visually-hidden" type="radio" name="mission" value="listening-post" checked />
+              <input class="visually-hidden" type="radio" name="mission" value="flight-school" checked />
+              <span>Flight School</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="listening-post" />
               <span>Listening Post</span>
             </label>
             <label class="switch-choice">
@@ -87,9 +91,9 @@
       </header>
 
       <section class="mission-intro" aria-labelledby="mission-title">
-        <p id="mission-tag" class="eyebrow mission-tag">Scout intercept</p>
-        <h1 id="mission-title">Listening Post</h1>
-        <p id="mission-objective" class="mission-objective">Chase the Scout and strike an exposed weak point.</p>
+        <p id="mission-tag" class="eyebrow mission-tag">Training range</p>
+        <h1 id="mission-title">Flight School</h1>
+        <p id="mission-objective" class="mission-objective">Practice flight and gunnery before taking on the Scout.</p>
         <p id="garage-ambush-progress" class="garage-ambush-progress" hidden></p>
       </section>
 
@@ -114,7 +118,7 @@
       </section>
 
       <form class="garage-console" aria-label="Craft loadout">
-        <fieldset class="part-family">
+        <fieldset id="craft-configurations" class="part-family">
           <legend>Craft configuration</legend>
           <div class="parts torpedo-configurations">
             <label class="part-choice">
@@ -217,9 +221,10 @@
         </fieldset>
 
         <button id="launch" class="button button-primary launch-button" type="button">
-          <span id="launch-label">Launch torpedo</span>
+          <span id="launch-label">Start Flight School</span>
           <span class="launch-arrow" aria-hidden="true"></span>
         </button>
+        <button id="skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         <button id="end-ambush" class="button button-quiet" type="button" hidden>End ambush</button>
         <p id="garage-record" class="garage-record" hidden></p>
       </form>
@@ -265,6 +270,7 @@
           <p id="flight-ems-guards" class="scout-action" hidden></p>
           <p id="flight-ambush-progress" class="scout-action"></p>
           <p id="flight-escape" class="scout-action"></p>
+          <p id="flight-signature" class="scout-action" hidden></p>
           <p id="flight-bay" class="scout-action" hidden></p>
         </div>
         <p id="flight-threat" class="flight-threat" role="status" hidden></p>
@@ -277,7 +283,7 @@
               <kbd aria-hidden="true">Esc</kbd> Pause
             </button>
           </div>
-          <div class="flight-weapon">
+          <div id="flight-weapon-panel" class="flight-weapon">
             <kbd id="flight-weapon-key">Space</kbd>
             <span class="eyebrow" id="flight-weapon-name">Cannon</span>
             <strong id="flight-weapon" data-state="ready">Ready</strong>
@@ -302,7 +308,7 @@
         <p id="flight-advice" class="flight-advice" role="status"></p>
         <aside class="flight-nav" aria-label="Flight navigation">
           <div class="flight-entry">
-            <span class="eyebrow">Ambush</span>
+            <span id="flight-nav-label" class="eyebrow">Ambush</span>
             <strong id="flight-ambush">—</strong>
           </div>
           <dl class="flight-nav-grid">
@@ -357,6 +363,7 @@
         <div class="overlay-actions">
           <button id="resume" class="button button-primary" type="button">Resume flight</button>
           <button id="pause-refit" class="button button-quiet" type="button">End this launch</button>
+          <button id="pause-skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         </div>
       </div>
     </section>
@@ -366,7 +373,7 @@
         <p id="debrief-mission-title" class="eyebrow">Listening Post debrief</p>
         <h2 id="result-title">Run complete</h2>
         <p id="result-copy" class="result-copy"></p>
-        <dl class="result-metrics">
+        <dl id="result-metrics" class="result-metrics">
           <div><dt>Score</dt><dd id="result-score">0</dd></div>
           <div><dt>Ambush time</dt><dd id="result-time">0.0 s</dd></div>
           <div><dt>Ship damage</dt><dd id="result-hull">0%</dd></div>
@@ -375,6 +382,7 @@
         <p id="result-formation" class="result-copy" hidden></p>
         <div class="overlay-actions">
           <button id="retry" class="button button-primary" type="button">Choose next torpedo</button>
+          <button id="debrief-skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         </div>
       </div>
     </section>

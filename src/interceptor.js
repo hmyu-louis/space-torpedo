@@ -290,13 +290,15 @@ function selectScreenInterceptors(interceptors, position) {
   screenCandidates.length = Math.min(screenCandidates.length, SCREEN_ENGAGEMENT_LIMIT);
 }
 
-function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, scout, dt, traceSight, traceMovement, center, engage, smokeBlocksSight) {
+function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, scout, dt, traceSight, traceMovement, center, engage,
+  playerTrackable, smokeBlocksSight) {
   interceptor.phaseRemaining = Math.max(0, interceptor.phaseRemaining - dt);
   interceptor.contactRemaining = Math.max(0, interceptor.contactRemaining - dt);
   interceptor.beamCooldown = Math.max(0, interceptor.beamCooldown - dt);
 
   const defensiveBeam = interceptor.beam?.pointDefense;
   if (defensiveBeam && interceptor.phaseRemaining <= EPSILON) resetInterceptorBeam(interceptor);
+  else if (!playerTrackable && interceptor.beam && !defensiveBeam) resetInterceptorBeam(interceptor);
 
   if (interceptor.phase === 'launch') {
     if (!move(interceptor, LAUNCH_SPEED, dt, traceMovement) || interceptor.phaseRemaining <= EPSILON) setPhase(interceptor, 'deploy');
@@ -365,7 +367,7 @@ function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, sc
     return;
   }
 
-  const clearPath = (screen ? distance <= SCREEN_LEASH : inBeamRange) &&
+  const clearPath = playerTrackable && (screen ? distance <= SCREEN_LEASH : inBeamRange) &&
     !smokeBlocksSight(interceptor.position, targetPosition) && traceSight(interceptor.position, targetPosition, interceptor.radius) === null;
   interceptor.contact = clearPath ? 'own' : null;
   let destination = targetPosition;
@@ -463,7 +465,10 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
     resetInterceptorBeam(interceptor);
     setPhase(interceptor, 'patrol');
   }
-  selectScreenInterceptors(interceptors, flight.position);
+  const playerTrackable = flight.torpedoSignature !== 'silent' ||
+    warships.some((warship) => isActiveWarship(warship) && warship.scout.detectedPlayer);
+  if (playerTrackable) selectScreenInterceptors(interceptors, flight.position);
+  else screenCandidates.length = 0;
   for (const interceptor of interceptors) {
     const { guardShip, screenShip, screenSlot } = interceptor;
     const home = guardShip ?? screenShip;
@@ -476,7 +481,7 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
     interceptor.position.sub(frameStart);
     movementStart.copy(interceptor.position);
     stepRelativeInterceptor(interceptor, relativeTargetPosition, relativeTargetVelocity, scout, dt, traceSight, traceMovement,
-      patrolCenter, !screenShip || screenCandidates.includes(interceptor), smokeBlocksSight);
+      patrolCenter, !screenShip || screenCandidates.includes(interceptor), playerTrackable, smokeBlocksSight);
     if (dt > 0) {
       const speed = interceptor.position.distanceTo(movementStart) / dt;
       const braking = (interceptor.driveSpeed - speed) / (dt * 175);

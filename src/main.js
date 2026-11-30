@@ -1,8 +1,10 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { MAX_AMBIENT_DRIFT_SPEED, traceDebris } from './debris.js';
 import { FIXED_STEP, MISSIONS, SCOUT, abandonFlight, ambushRecordCraft, blastDistance, blastHullDamage,
-  createAmbushRun, emsDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
-import { closingSpeed } from './guidance.js';
+  createAmbushRun, createSchoolFlight, emsDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
+import { FLIGHT_SCHOOL, SCHOOL_DRILL_COUNT, advanceSchoolDrill, createSchoolDrill,
+  practiceDroneLead, schoolAdvice, schoolProgress } from './flight-school.js';
+import { closingSpeed, interceptTime } from './guidance.js';
 import { interceptorName, vacantScreenSlot } from './interceptor.js';
 import { MINES_PER_FIELD, MINE_ARM_TIME, MINE_LIFETIME, MINE_LIMIT } from './mines.js';
 import { createRadar } from './radar.js';
@@ -72,7 +74,8 @@ for (const missionId of Object.keys(MISSIONS)) {
   if (missionId === firstMission) mergeRecord(torpedoKey, saved.record);
 }
 const preferences = {
-  mission: Object.hasOwn(MISSIONS, savedMission) ? savedMission : firstMission,
+  mission: Object.hasOwn(MISSIONS, savedMission) ? savedMission : (saved.schoolCompleted ? firstMission : FLIGHT_SCHOOL.id),
+  schoolCompleted: saved.schoolCompleted === true,
   configuration: getTorpedoConfiguration(configuration).id,
   view: saved.view === 'nose' ? 'nose' : 'chase',
   inputStyle: saved.inputStyle === 'mouse' ? 'mouse' : 'keyboard',
@@ -206,6 +209,7 @@ function startGame(scene) {
   let mouseX = 0;
   let mouseY = 0;
   let playerShipView = 'bridge';
+  let schoolView = 'chase';
   let secondaryPressed = false;
   let bowPressed = false;
   let lastFrame;
@@ -259,6 +263,11 @@ function startGame(scene) {
   const driftMarker = makeMarker('drift');
   const brakeMarker = makeMarker('brake', true);
   setText(brakeMarker.firstElementChild, 'Brake aim');
+  const schoolMarker = makeMarker('fleet', true);
+  schoolMarker.classList.add('is-tracked');
+  const schoolLeadMarker = makeMarker('fleet', true);
+  schoolLeadMarker.classList.add('is-tracked', 'marker-school-lead');
+  setText(schoolLeadMarker.firstElementChild, 'Lead aim');
   let trackedWarship;
 
   const hud = {
@@ -268,6 +277,7 @@ function startGame(scene) {
     mass: byId('flight-mass'),
     drive: byId('flight-drive'),
     weapon: byId('flight-weapon'),
+    weaponPanel: byId('flight-weapon-panel'),
     weaponName: byId('flight-weapon-name'),
     weaponKey: byId('flight-weapon-key'),
     playerBow: byId('flight-player-bow'),
@@ -284,6 +294,7 @@ function startGame(scene) {
     guardsSuppressed: byId('flight-ems-guards'),
     ambushProgress: byId('flight-ambush-progress'),
     escape: byId('flight-escape'),
+    signature: byId('flight-signature'),
     bay: byId('flight-bay'),
     defense: byId('flight-defense'),
     bowBeam: byId('flight-bow-beam'),
@@ -305,11 +316,12 @@ function startGame(scene) {
 
   function updateMission() {
     const mission = MISSIONS[preferences.mission];
+    const school = mission === FLIGHT_SCHOOL;
     const ship = mission.ship ?? SCOUT;
     const ongoing = hasNextLaunch();
     const preview = ongoing ? ambushRun.flight.warships.find(isActiveWarship) : null;
     const previewShip = preview?.ship ?? ship;
-    previewConfiguration = getTorpedoConfiguration(preferences.configuration);
+    previewConfiguration = getTorpedoConfiguration(school ? 'cannon' : preferences.configuration);
     setText(byId('garage-torpedo-name'), previewConfiguration.label);
     const isGunner = Boolean(previewConfiguration.weapon);
     const isBattleship = Boolean(previewConfiguration.ship);
@@ -327,8 +339,9 @@ function startGame(scene) {
     setText(byId('mission-title'), mission.title);
     setText(byId('mission-tag'), mission.tag);
     const shieldPlan = 'Overload the shield, use EMS, or strike while the ship is firing.';
-    const escapeObjective = mission.formation ? 'Sink all ships before they escape the wreck zone.'
-      : `Sink the ${ship.name} before it escapes the wreck zone.`;
+    const escapeObjective = school ? 'Complete five flight and gunnery drills.'
+      : mission.formation ? 'Intercept the fleet before it completes the crossing.'
+      : `Intercept the ${ship.name} before it completes the crossing.`;
     const briefing = mission.briefing ?? shieldPlan;
     setText(byId('mission-objective'), `${escapeObjective} ${briefing}`);
     setText(byId('flight-mission-title'), mission.title);
@@ -344,7 +357,9 @@ function startGame(scene) {
     });
     garageRecord.hidden = !recordLines.length;
     setText(garageRecord, recordLines.join('\n'));
-    setText(byId('launch-label'), isBattleship ? 'Deploy battleship' : ongoing ? 'Launch next torpedo' : 'Launch torpedo');
+    setText(byId('launch-label'), school ? 'Start Flight School' : isBattleship ? 'Deploy battleship' : ongoing ? 'Launch next torpedo' : 'Launch torpedo');
+    byId('craft-configurations').hidden = school;
+    byId('skip-school').hidden = !school;
     const progress = byId('garage-ambush-progress');
     progress.hidden = !ongoing;
     byId('end-ambush').hidden = !ongoing;
@@ -354,7 +369,7 @@ function startGame(scene) {
       const { shield } = preview;
       const status = [previous.mission.formation
         ? formationStatus(previous) : `${Math.floor(previous.scoutDamage)}% ship damage`];
-      status.push(`${preview.name} · ${Math.ceil(distanceToEscape(preview.scout.position)).toLocaleString()} u to escape`);
+      status.push(`${preview.name} · ${Math.ceil(distanceToEscape(preview.scout.position, preview.scout.withdrawalDirection)).toLocaleString()} u to exit`);
       if (shield?.disabled) status.push('shield generator disabled');
       else if (shield) {
         const generatorEms = preview.moduleSuppression['shield-generator'];
@@ -425,11 +440,24 @@ function startGame(scene) {
   }
 
   function launch() {
+    if (preferences.mission === FLIGHT_SCHOOL.id) {
+      schoolView = 'chase';
+      startFlight(createSchoolFlight());
+      return;
+    }
     if (!ambushRun) ambushRun = createAmbushRun(preferences.mission);
     const next = launchAmbushTorpedo(ambushRun, preferences.configuration);
-    if (!next) return;
+    if (next) startFlight(next);
+    else {
+      const progress = byId('garage-ambush-progress');
+      progress.hidden = false;
+      setText(progress, 'No clear deployment point. Try launching again.');
+    }
+  }
+
+  function startFlight(next, keepZoom = false) {
     clearInput();
-    zoomed = false;
+    if (!keepZoom) zoomed = false;
     playerShipView = 'bridge';
     flight = next;
     screens.flight.dataset.craft = flight.craftType;
@@ -439,18 +467,40 @@ function startGame(scene) {
     hud.playerBow.hidden = hud.playerShield.hidden = hud.bridgeDeck.hidden = hud.heavyReticle.hidden = !flight.capital;
     hud.doubleBoost.hidden = !flight.profile.doubleBoostDuration;
     scene.resetFlight();
-    for (const marker of [noseMarker, driftMarker, brakeMarker]) marker.hidden = true;
+    for (const marker of [noseMarker, driftMarker, brakeMarker, schoolMarker, schoolLeadMarker]) marker.hidden = true;
     for (const { marker } of interceptorMarkers.values()) marker.remove();
     interceptorMarkers.clear();
     for (const { marker } of fleetMarkers) marker.hidden = true;
     byId('warship-button').hidden = !flight.mission.formation;
-    trackWarship(flight.warships.find(isActiveWarship));
     setText(hud.ambush, `${flight.ambush.label} · ${Math.round(flight.ambushDistance).toLocaleString()} u`);
     hud.threat.hidden = true;
     hud.scoutAction.hidden = true;
+    hud.defense.hidden = Boolean(flight.school);
+    hud.weaponPanel.hidden = false;
+    hud.escape.hidden = Boolean(flight.school);
+    hud.signature.hidden = Boolean(flight.school || flight.capital);
+    setText(byId('flight-nav-label'), flight.school ? 'Training range' : 'Ambush');
+    setText(byId('pause-refit'), flight.school ? 'Restart current drill' : 'End this launch');
+    byId('pause-skip-school').hidden = !flight.school;
+    if (flight.school) {
+      updateSchoolObjective();
+      for (const status of [hud.shield, hud.smoke, hud.mines, hud.radarMines, hud.systemsSuppressed, hud.guardsSuppressed, hud.bay, hud.bowBeam]) status.hidden = true;
+    } else trackWarship(flight.warships.find(isActiveWarship));
     changeScreen('flight', canvas);
     updateCameraLabel();
     captureMouse();
+  }
+
+  function updateSchoolObjective() {
+    const { school, warships } = flight;
+    trackWarship(warships.find(({ ship }) => ship === school.target) ?? warships[0]);
+    const label = school.label ?? trackedWarship.name;
+    hud.weaponPanel.hidden = !school.target;
+    setText(byId('radar-ship-name'), label);
+    byId('flight-radar').setAttribute('aria-label', `${label} radar`);
+    setText(byId('flight-mission-objective'), school.title);
+    setText(hud.ambushProgress, `Drill ${school.index + 1} of ${SCHOOL_DRILL_COUNT}`);
+    lastRadarDraw = -Infinity;
   }
 
   function pause() {
@@ -475,6 +525,19 @@ function startGame(scene) {
     clearInput();
   }
 
+  function leaveSchool() {
+    preferences.mission = firstMission;
+    byId('garage').querySelector(`input[name="mission"][value="${firstMission}"]`).checked = true;
+    savePreferences();
+    refit();
+  }
+
+  function retry() {
+    if (!flight.school) refit();
+    else if (flight.result.success && flight.school.index === SCHOOL_DRILL_COUNT - 1) leaveSchool();
+    else endLaunch();
+  }
+
   function hasNextLaunch() {
     return ambushRun?.flight?.result?.ambushEnded === false;
   }
@@ -485,12 +548,20 @@ function startGame(scene) {
   }
 
   function endLaunch() {
+    if (flight.school) {
+      startFlight(createSchoolFlight(flight.school.index), true);
+      return;
+    }
     abandonFlight(flight);
     finish(lastFrame);
   }
 
+  function flightView() {
+    return flight.capital ? playerShipView : flight.school ? schoolView : preferences.view;
+  }
+
   function updateCameraLabel() {
-    const mode = flight.capital ? playerShipView : preferences.view;
+    const mode = flightView();
     screens.flight.dataset.view = mode;
     const lower = flight.capital?.sight.lower;
     const view = mode === 'bridge' ? (lower ? 'Lower bridge' : 'Upper bridge') : mode === 'nose' ? 'Nose' : 'Chase';
@@ -507,6 +578,8 @@ function startGame(scene) {
     if (phase !== 'flight') return;
     if (flight.capital) {
       playerShipView = playerShipView === 'bridge' ? 'chase' : 'bridge';
+    } else if (flight.school) {
+      schoolView = schoolView === 'chase' ? 'nose' : 'chase';
     } else {
       preferences.view = preferences.view === 'chase' ? 'nose' : 'chase';
       savePreferences();
@@ -528,9 +601,16 @@ function startGame(scene) {
 
   function formationStatus(state) {
     const sunk = state.warships.filter((warship) => warship.defeated).length;
-    const escaped = state.warships.filter((warship) => warship.escaped).length;
+    const crossed = state.warships.filter((warship) => warship.escaped === 'crossed').length;
+    const diverted = state.warships.filter((warship) => warship.escaped === 'diverted').length;
     const total = state.warships.length;
-    return `${total - sunk - escaped}/${total} ${state.mission.formationLabel} inside · ${sunk} sunk · ${escaped} escaped`;
+    return `${total - sunk - crossed - diverted}/${total} ${state.mission.formationLabel} inside · ${sunk} sunk · ${crossed} crossed · ${diverted} diverted`;
+  }
+
+  function escapeMessage(warship) {
+    return warship.escaped === 'diverted'
+      ? `${warship.name} escaped after abandoning the crossing.`
+      : `${warship.name} completed the crossing.`;
   }
 
   function trackWarship(warship) {
@@ -551,6 +631,12 @@ function startGame(scene) {
   }
 
   function finish(time) {
+    if (flight.school) {
+      finishSchool(time);
+      return;
+    }
+    byId('result-metrics').hidden = false;
+    byId('debrief-skip-school').hidden = true;
     const { result, warhead, weapon } = flight;
     const { ship } = result.warship;
     const hitTarget = ship.targets.find((target) => target.id === result.targetId);
@@ -580,7 +666,7 @@ function startGame(scene) {
       'mine-strike': `A mine blast destroyed the ${name}.`,
       recalled: 'This launch ended. Any damage dealt to the ship carries forward.',
       boundary: `You left the flight area. Use the radar to turn back toward the ${name}.`,
-      escaped: `${name} reached the edge of the wreck zone.`,
+      escaped: escapeMessage(result.warship),
       debris: `Your ${craftName} struck wreckage. Use RCS to drift around debris, or clear a path with ${flight.capital ? 'heavy cannon' : 'Cannon'} fire.`,
       'debris-strike': `Drifting wreckage destroyed the ${name}.`,
       'interceptor-collision': `Your ${craftName} and ${interceptor} were destroyed in the collision.`,
@@ -631,8 +717,9 @@ function startGame(scene) {
     const neutralized = formation && result.warship.defeated && result.launchDamage > 0;
     let title = resultTitles[result.kind] ?? 'Strike failed';
     if (result.success) title = clearTitle;
+    else if (result.partialVictory) title = 'Partial ambush success';
     else if (result.ambushEnded) {
-      title = formation ? 'Ambush lost' : `${name} escaped`;
+      title = formation ? 'Ambush lost' : `${name} crossed the zone`;
       if (formation) copy = `${copy} A full win requires sinking every ship.`;
     } else if (neutralized) title = `${name} neutralized`;
     setText(byId('result-title'), title);
@@ -665,6 +752,31 @@ function startGame(scene) {
       updateMission();
     }
 
+    debriefStart = time;
+    changeScreen('debrief', byId('retry'));
+    releaseMouse();
+    clearInput();
+  }
+
+  function finishSchool(time) {
+    const complete = flight.result.success && flight.school.index === SCHOOL_DRILL_COUNT - 1;
+    const failure = {
+      fuel: 'You ran out of fuel.', boundary: 'You flew outside the practice range.',
+      crash: 'You collided with the target. Fire from a distance.', debris: 'You hit drifting wreckage.',
+    };
+    setText(byId('result-title'), complete ? 'Flight School complete' : flight.school.title);
+    setText(byId('result-copy'), complete
+      ? 'You’re ready for Listening Post. Choose a loadout and intercept the Scout before it escapes.'
+      : `${failure[flight.result.kind] ?? 'This attempt ended.'} Restart this drill with a fresh tank.`);
+    byId('result-metrics').hidden = true;
+    byId('result-damage').hidden = true;
+    byId('result-formation').hidden = true;
+    byId('debrief-skip-school').hidden = complete;
+    setText(byId('retry'), complete ? 'Continue to Listening Post' : 'Restart current drill');
+    if (complete) {
+      preferences.schoolCompleted = true;
+      savePreferences();
+    }
     debriefStart = time;
     changeScreen('debrief', byId('retry'));
     releaseMouse();
@@ -1046,14 +1158,14 @@ function startGame(scene) {
     lastRadarDraw = time;
     radarContacts.warships.length = 0;
     for (const [index, warship] of flight.warships.entries()) {
-      if (!isActiveWarship(warship)) continue;
+      if (!isActiveWarship(warship) || (flight.school && warship !== trackedWarship)) continue;
       const pose = warship.scout;
       const contact = radarShipPool[index] ??= { position: new Vector3(), velocity: null };
       const sensed = sensorContacts.get(warship);
       if (!sensed?.known) continue;
       contact.position.copy(sensed.position);
       contact.obscured = sensed.obscured;
-      contact.velocity = sensed.obscured ? null : pose.velocity;
+      contact.velocity = sensed.obscured || flight.school?.guide ? null : pose.velocity;
       radarContacts.warships.push(contact);
     }
     const { interceptors } = flight;
@@ -1095,11 +1207,13 @@ function startGame(scene) {
     setText(hud.bank, attitudeAngle(-attitude.z, 'R', 'L'));
     setText(hud.brakeRange, brakingDistance === null ? '—' : `${Math.ceil(brakingDistance)} u`);
 
+    if (flight.school) return;
+
     const { scout, name } = trackedWarship;
     const { friendlyFire, debrisImpact, lastEscape } = flight;
     if (lastEscape && flight.time - lastEscape.time < 3) {
       hud.scoutAction.hidden = false;
-      setText(hud.scoutAction, `${lastEscape.warship.name} escaped the wreck zone`);
+      setText(hud.scoutAction, escapeMessage(lastEscape.warship));
       return;
     }
     if (debrisImpact && flight.time - debrisImpact.time < 2 &&
@@ -1118,7 +1232,7 @@ function startGame(scene) {
       return;
     }
     const firingRcs = scout.rcsForce.lengthSq() > .02 || scout.rcsTorque.lengthSq() > .02;
-    const maneuver = scout.boosting ? 'boosting' : firingRcs ? 'using RCS' : '';
+    const maneuver = scout.withdrawalDirection ? 'withdrawing' : scout.boosting ? 'boosting' : firingRcs ? 'using RCS' : '';
     const action = scout.detectedIncomingFire ? `detected your rounds${maneuver ? ` · ${maneuver}` : ''}` : maneuver;
     hud.scoutAction.hidden = !scout.obscuredBySmoke && !action && !scout.coveredByDebris;
     setText(hud.scoutAction, scout.obscuredBySmoke ? `Smoke cover · Hidden from ${name}` : scout.coveredByDebris
@@ -1193,10 +1307,74 @@ function startGame(scene) {
     }
   }
 
+  function updateFlightReadouts() {
+    const recoil = Boolean(flight.weapon?.recoil);
+    const rcsActive = flight.rcsBurning || recoil;
+    const boost = flight.boostLevel === 2 ? (rcsActive ? '2× boost + RCS' : '2× boost') : (rcsActive ? 'Main + RCS' : 'Booster');
+    const drive = flight.braking ? 'RCS braking'
+      : flight.boosting ? boost : recoil ? 'Recoil RCS' : rcsActive ? 'RCS' : 'Coasting';
+    setText(hud.speed, String(Math.round(flight.speed)));
+    setText(hud.mass, flight.capital ? `${(flight.mass / 1000).toFixed(1)} t` : `${flight.mass.toFixed(1)} kg`);
+    setText(hud.drive, drive);
+    updateFuelGauge();
+    setText(hud.time, `${flight.time.toFixed(1)} s`);
+  }
+
+  function updateSchoolHud(alpha) {
+    const { school, weapon } = flight;
+    const { scout, name, scoutDamage } = trackedWarship;
+    const targetLabel = school.label ?? name;
+    if (school.guide) scoutPosition.copy(school.guide);
+    else scoutPosition.lerpVectors(scout.previousPosition, scout.position, alpha);
+    senseContact(trackedWarship, scoutPosition);
+    scoutOffset.subVectors(scoutPosition, renderPosition);
+    const range = scoutOffset.length();
+    setText(schoolMarker.firstElementChild, `${targetLabel} · ${Math.round(range)} u`);
+    positionMarker(schoolMarker, scene.project(scoutPosition), true);
+
+    front.set(0, 0, -1).applyQuaternion(renderOrientation);
+    const aimDistance = Math.max(40, range);
+    aimPoint.copy(renderPosition).addScaledVector(front, aimDistance);
+    positionMarker(noseMarker, scene.project(aimPoint));
+    driftMarker.hidden = flight.speed <= .1;
+    if (!driftMarker.hidden) {
+      aimPoint.copy(renderPosition).addScaledVector(flight.travel, aimDistance);
+      positionMarker(driftMarker, scene.project(aimPoint), true);
+    }
+
+    relativeVelocity.subVectors(scout.velocity, flight.velocity);
+    const closing = -Math.round(closingSpeed(scoutOffset, relativeVelocity));
+    setText(hud.closing, `${closing > 0 ? '+' : ''}${closing} u/s`);
+    hud.closing.dataset.state = closing < 0 ? 'opening' : 'closing';
+    schoolLeadMarker.hidden = school.index !== 4 ||
+      !practiceDroneLead(aimPoint, scoutPosition, scout.velocity, renderPosition, flight.velocity, weapon.profile);
+    if (!schoolLeadMarker.hidden) positionMarker(schoolLeadMarker, scene.project(aimPoint), true);
+
+    if (school.target) {
+      updateWeaponStatus(false);
+      if (school.index === 4) setText(hud.weapon, `${Math.floor(scoutDamage / 50)} / 2 hits`);
+    } else noseMarker.classList.remove('is-firing');
+    updateFlightInstruments(null);
+    updateFlightReadouts();
+    const progress = schoolProgress(flight);
+    const drillCount = `Drill ${school.index + 1} of ${SCHOOL_DRILL_COUNT}`;
+    setText(hud.ambushProgress, progress ? `${drillCount} · ${progress}` : drillCount);
+    hud.scoutAction.hidden = school.startedAt === null || flight.time - school.startedAt >= 2.5;
+    if (!hud.scoutAction.hidden) setText(hud.scoutAction, school.arrival);
+    setText(hud.ambush, `${Math.round(range)} u`);
+    const cameraHints = school.target ? 'C switch camera · Z zoom' : 'C switch camera · R reverse';
+    setText(hud.inputHint, cameraHints);
+    setText(hud.advice, schoolAdvice(school, mouseStatus === 'locked'));
+  }
+
   function updateHud(alpha) {
-    if (!isActiveWarship(trackedWarship)) cycleWarship();
     renderPosition.lerpVectors(flight.previousPosition, flight.position, alpha);
     renderOrientation.slerpQuaternions(flight.previousOrientation, flight.orientation, alpha);
+    if (flight.school) {
+      updateSchoolHud(alpha);
+      return;
+    }
+    if (!isActiveWarship(trackedWarship)) cycleWarship();
     const { scout, ship, shield, name, pointDefense, flakDefense, beamDefense, defense } = trackedWarship;
     scoutPosition.lerpVectors(scout.previousPosition, scout.position, alpha);
     scoutOrientation.slerpQuaternions(scout.previousOrientation, scout.orientation, alpha);
@@ -1247,21 +1425,19 @@ function startGame(scene) {
     }
     updateFlightInstruments(brakingDistance);
 
-    const recoil = Boolean(flight.weapon?.recoil);
-    const rcsActive = flight.rcsBurning || recoil;
-    const boost = flight.boostLevel === 2 ? (rcsActive ? '2× boost + RCS' : '2× boost') : (rcsActive ? 'Main + RCS' : 'Booster');
-    const drive = flight.braking ? 'RCS braking'
-      : flight.boosting ? boost : recoil ? 'Recoil RCS' : rcsActive ? 'RCS' : 'Coasting';
-    setText(hud.speed, String(Math.round(flight.speed)));
-    setText(hud.mass, flight.capital ? `${(flight.mass / 1000).toFixed(1)} t` : `${flight.mass.toFixed(1)} kg`);
-    setText(hud.drive, drive);
-    updateFuelGauge();
-    setText(hud.time, `${flight.time.toFixed(1)} s`);
+    updateFlightReadouts();
     setText(hud.ambushProgress, flight.mission.formation ? formationStatus(flight) : `Ship damage ${Math.floor(flight.scoutDamage)}%`);
-    const escape = contact.known ? Math.ceil(distanceToEscape(scoutPosition)) : null;
+    if (!hud.signature.hidden) {
+      const tracked = flight.warships.some((warship) => isActiveWarship(warship) && warship.scout.detectedPlayer);
+      hud.signature.dataset.state = tracked ? 'tracked' : flight.torpedoSignature;
+      setText(hud.signature, tracked ? 'Enemy tracking your torpedo' : flight.torpedoSignature === 'silent'
+        ? 'Silent drift · Detectable within 3,000 u' : 'Signature exposed');
+    }
+    const exitLabel = scout.withdrawalDirection ? 'Diverting' : 'Crossing';
+    const escape = contact.known ? Math.ceil(distanceToEscape(scoutPosition, scout.withdrawalDirection)) : null;
     hud.escape.dataset.state = escape !== null && escape < 1000 ? 'near' : 'clear';
     setText(hud.escape, escape === null ? 'Escape distance obscured'
-      : `Escape in ${escape.toLocaleString()} u${contact.obscured ? ' · Last known' : ''}`);
+      : `${exitLabel} · ${escape.toLocaleString()} u to exit${contact.obscured ? ' · Last known' : ''}`);
     const rotationHint = flight.capital ? (mouseStatus === 'locked' ? 'WASD/QE steer · Mouse aim' : 'WASD/QE steer · Drag to aim')
       : mouseStatus === 'locked' ? 'Mouse rotate' : 'WASD/QE rotate';
     const armorPiercing = flight.warhead?.id === 'armor-piercing';
@@ -1290,6 +1466,7 @@ function startGame(scene) {
       : sortieTime < 6 ? 'Aim with the mouse · F fires the active deck · Tab switches decks' : '';
     else if (mouseStatus === 'pending') advice = 'Capturing mouse…';
     else if (mouseStatus === 'unavailable' && sortieTime < 3) advice = 'Mouse capture unavailable. Rotate with WASD or Q/E.';
+    else if (flight.torpedoSignature === 'silent' && sortieTime < 5) advice = 'Drift and tumble silently. Thrust or weapon fire exposes your signature.';
     else if (flight.braking) advice = 'RCS braking · Hold B to cancel drift';
     else if (contact.obscured) advice = contact.known ? 'Smoke is blocking the target · Check the last known contact on radar'
       : 'Smoke is blocking the target · Move clear to reacquire';
@@ -1336,15 +1513,20 @@ function startGame(scene) {
     if (phase === 'flight') {
       if (flight.capital || mouseStatus !== 'pending') accumulator += delta;
       while (accumulator >= FIXED_STEP && !flight.result) {
-        stepFlight(flight, readInput());
+        const controls = readInput();
+        stepFlight(flight, controls);
         accumulator -= FIXED_STEP;
+        if (flight.school && !flight.result && advanceSchoolDrill(flight, controls, FIXED_STEP)) {
+          flight.school = createSchoolDrill(flight.school.index + 1, flight.time, flight.position);
+          updateSchoolObjective();
+        }
       }
       if (flight.result) {
         finish(time);
         scene.renderDebrief(flight, 0, preferences.reducedMotion);
       } else {
         const alpha = accumulator / FIXED_STEP;
-        scene.renderFlight(flight, flight.capital ? playerShipView : preferences.view, delta, alpha, preferences.reducedMotion, zoomed);
+        scene.renderFlight(flight, flightView(), delta, alpha, preferences.reducedMotion, zoomed);
         updateHud(alpha);
         updateRadar(time);
       }
@@ -1356,7 +1538,7 @@ function startGame(scene) {
       if (debriefStart === undefined) debriefStart = time;
       scene.renderDebrief(flight, time - debriefStart, preferences.reducedMotion);
     } else if (redrawPause) {
-      scene.renderFlight(flight, flight.capital ? playerShipView : preferences.view, 0, 1, preferences.reducedMotion, zoomed);
+      scene.renderFlight(flight, flightView(), 0, 1, preferences.reducedMotion, zoomed);
       redrawPause = false;
     }
 
@@ -1393,8 +1575,9 @@ function startGame(scene) {
     });
   }
 
-  for (const [id, action] of [['launch', launch], ['retry', refit], ['pause-button', pause], ['resume', resume],
-    ['pause-refit', endLaunch], ['end-ambush', endAmbush]]) {
+  for (const [id, action] of [['launch', launch], ['retry', retry], ['pause-button', pause], ['resume', resume],
+    ['pause-refit', endLaunch], ['end-ambush', endAmbush], ['skip-school', leaveSchool],
+    ['pause-skip-school', leaveSchool], ['debrief-skip-school', leaveSchool]]) {
     byId(id).addEventListener('click', action);
   }
 
@@ -1437,7 +1620,7 @@ function startGame(scene) {
     } else if (flightKeys.has(event.code)) {
       if (event.code === 'Space' && event.target instanceof HTMLButtonElement) return;
       event.preventDefault();
-      keys.add(event.code);
+      if (!flight.school || !event.repeat) keys.add(event.code);
     }
   });
 

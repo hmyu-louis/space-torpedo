@@ -304,6 +304,12 @@ function makeShip(ship, { mistShield = false } = {}) {
     addBattleshipDetails(group, details, lights, thrusterLights);
   } else if (isCruiser) {
     addCruiserDetails(group, details, lights, thrusterLights);
+  } else if (ship.schoolTarget) {
+    const [width, height, depth] = ship.hull[0].size;
+    for (const side of [-1, 1]) {
+      details.push([[side * width * .31, 0, depth * .5], [width * .13, height * .54, 4], RUST]);
+      lights.push([[side * width * .31, height * .12, depth * .5 + 2.1], [width * .1, 4, .8], AMBER]);
+    }
   } else if (ship === SCOUT) {
     for (const z of [-154, -108, -62, -16, 30, 76]) {
       details.push([[0, 28.2, z], [19, 2, 37], GRAPHITE]);
@@ -1574,21 +1580,21 @@ function makeDebrisView() {
     hulls.count = pieces.length;
     ribs.count = pieces.length * 2;
     for (const [index, piece] of pieces.entries()) {
-      const { size, orientation, variant } = piece;
+      const { size, previousOrientation, orientation, variant } = piece;
       center.lerpVectors(piece.previousPosition, piece.position, alpha);
       placement.position.copy(center);
-      placement.quaternion.copy(orientation);
+      placement.quaternion.slerpQuaternions(previousOrientation, orientation, alpha);
       placement.scale.copy(size);
       placement.updateMatrix();
       hulls.setMatrixAt(index, placement.matrix);
       hulls.setColorAt(index, color.setHex(hullColors[variant]));
 
-      placement.position.set(0, size.y * .51, -size.z * .13).applyQuaternion(orientation).add(center);
+      placement.position.set(0, size.y * .51, -size.z * .13).applyQuaternion(placement.quaternion).add(center);
       placement.scale.set(size.x * .82, size.y * .045, size.z * .085);
       placement.updateMatrix();
       ribs.setMatrixAt(index * 2, placement.matrix);
       ribs.setColorAt(index * 2, color.setHex(variant === 1 ? 0x8a9fb4 : RUST));
-      placement.position.set(size.x * .07, size.y * .49, size.z * .17).applyQuaternion(orientation).add(center);
+      placement.position.set(size.x * .07, size.y * .49, size.z * .17).applyQuaternion(placement.quaternion).add(center);
       placement.scale.set(size.x * .55, size.y * .09, size.z * .19);
       placement.updateMatrix();
       ribs.setMatrixAt(index * 2 + 1, placement.matrix);
@@ -1712,6 +1718,24 @@ export function createScene(canvas) {
   const smokeView = makeSmokeView(document.getElementById('smoke-haze'));
   const mineView = makeMineView();
   const breakupView = makeBreakupView();
+  const schoolGuide = new THREE.Group();
+  const guideMaterial = new THREE.MeshBasicMaterial({ color: CYAN, side: THREE.DoubleSide, toneMapped: false });
+  const guideStripeMaterial = new THREE.MeshBasicMaterial({ color: 0xffe4b8, toneMapped: false });
+  const guideRing = new THREE.RingGeometry(.91, 1, 32);
+  schoolGuide.add(new THREE.Mesh(guideRing, guideMaterial));
+  const guideStripe = new THREE.Mesh(BOX, guideStripeMaterial);
+  guideStripe.position.y = 1.04;
+  guideStripe.scale.set(.38, .19, .07);
+  schoolGuide.add(guideStripe);
+  const schoolHeading = new THREE.Group();
+  schoolHeading.add(new THREE.Mesh(guideRing, new THREE.MeshBasicMaterial({
+    color: CYAN, transparent: true, opacity: .45, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+  })), guideStripe.clone());
+  const schoolBankReference = new THREE.Mesh(BOX, new THREE.MeshBasicMaterial({ color: CYAN, toneMapped: false }));
+  schoolBankReference.scale.set(.1, .22, .07);
+  schoolHeading.add(schoolBankReference);
+  schoolHeading.scale.setScalar(11);
+  schoolGuide.visible = schoolHeading.visible = false;
   const interceptorViews = [];
   const interceptorBeamViews = [];
   const wingViews = new Map();
@@ -1722,6 +1746,7 @@ export function createScene(canvas) {
   scene.add(scout.group, sky.group, sky.dust, torpedo.group, beamView.group, bowBeamView.group,
     ...enemyBeamViews.map(({ group }) => group),
     combat.group, debrisView.group, smokeView.group, mineView.mesh, breakupView.group, trail.mesh, impact.group, impact.breach);
+  scene.add(schoolGuide, schoolHeading);
   scene.add(new THREE.HemisphereLight(0xd9e9f7, 0x4b647c, 1.64));
   const daylight = new THREE.DirectionalLight(0xcfedff, 2.85);
   daylight.position.set(170, 240, 140);
@@ -1905,6 +1930,7 @@ export function createScene(canvas) {
   }
 
   function resetFlight() {
+    schoolGuide.visible = schoolHeading.visible = false;
     trail.reset();
     viewMode = '';
     activeResult = null;
@@ -1955,6 +1981,7 @@ export function createScene(canvas) {
   }
 
   function renderGarage(profile, torpedoPreview, shipPreview, state) {
+    schoolGuide.visible = schoolHeading.visible = false;
     resize();
     const frame = [profile, ship, state, width, height, pixelRatio];
     for (const { viewport, yaw, pitch } of [torpedoPreview, shipPreview]) {
@@ -2049,6 +2076,24 @@ export function createScene(canvas) {
     torpedo.group.visible = !state.capital && !noseView;
     sky.dust.visible = !reducedMotion;
     const blend = THREE.MathUtils.clamp(alpha, 0, 1);
+    const school = state.school;
+    schoolGuide.visible = Boolean(school?.guide);
+    schoolHeading.visible = Boolean(school?.headingGuide);
+    if (schoolHeading.visible) {
+      schoolHeading.position.copy(school.headingGuide);
+      schoolHeading.quaternion.copy(school.guideOrientation);
+      schoolBankReference.position.set(.78 * Math.sin(school.bankError), .78 * Math.cos(school.bankError), .05);
+      schoolBankReference.rotation.z = -school.bankError;
+      guideStripeMaterial.color.setHex(school.bankAligned ? 0xc7ffb3 : 0xffe4b8);
+    }
+    if (schoolGuide.visible) {
+      schoolGuide.position.copy(school.guide);
+      schoolGuide.quaternion.copy(school.guideOrientation);
+      schoolGuide.scale.setScalar(school.radius);
+      const guideReady = school.bankAligned || (school.index === 0 && school.heldFor > 0);
+      guideMaterial.color.setHex(guideReady ? PULSE : schoolHeading.visible ? AMBER : CYAN);
+      guideStripe.visible = schoolHeading.visible;
+    }
     const elapsed = Math.min(.05, dt);
     showWarships(state, blend, reducedMotion, null, zoomed);
     pose.lerpVectors(state.previousPosition, state.position, blend);
@@ -2103,8 +2148,8 @@ export function createScene(canvas) {
       camera.position.copy(pose).add(chaseOffset);
       let hull = null;
       for (const [index, warship] of state.warships.entries()) {
-        if (!isActiveWarship(warship)) continue;
         const { group } = warshipView(index, warship.ship);
+        if (!group.visible) continue;
         const blocked = traceHull(pose, camera.position, .65, group.position, group.quaternion, warship.ship, warship.bayShutter?.closed);
         if (blocked !== null && (hull === null || blocked < hull)) hull = blocked;
       }
@@ -2141,6 +2186,7 @@ export function createScene(canvas) {
 
   function renderDebrief(state, timeSince, reducedMotion) {
     resize();
+    schoolGuide.visible = schoolHeading.visible = false;
     const result = state.result;
     if (!result) return;
     if (playerBattleship) playerBattleship.group.visible = false;

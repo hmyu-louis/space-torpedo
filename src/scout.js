@@ -1,6 +1,7 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { traceDebris } from './debris.js';
 import { smokeObscures } from './smoke.js';
+import { MAX_TORPEDO_DEPLOYMENT_RANGE, SILENT_DETECTION_RANGE } from './wreck-zone.js';
 
 const STANDARD_SENSORS = { acquire: 5000, release: 6000, projectileRange: 2200, projectileCorridor: 180 };
 
@@ -38,6 +39,7 @@ const mainAcceleration = new Vector3();
 const bowHeading = new Vector3();
 const bowTarget = new Vector3();
 const bowOrientation = new Quaternion();
+const withdrawalVelocity = new Vector3();
 
 function setEvadeOffset(scout, direction) {
   scout.evadeOffset.copy(direction).setLength(scout.agile ? 106 : EVADE_DISTANCE)
@@ -73,6 +75,7 @@ export function createScout(forwardSpeed, ship) {
     evadeAttitude: new Vector3(),
     baseOrientation: new Quaternion(),
     cruiseVelocityZ: -forwardSpeed,
+    withdrawalDirection: null,
     evadeTime: 0,
     recognizesGunner: false,
     dodges: 0,
@@ -84,10 +87,8 @@ function planEvasion(scout, position, velocity, incomingRound, threatRadius) {
     evadeFlyby(scout, incomingRound.position, incomingRound.velocity, false, scout.sensors.projectileCorridor);
     return;
   }
-  if (!scout.sensorsOnline || scout.coveredByDebris || scout.obscuredBySmoke) return;
-  const trackingRange = scout.detectedPlayer ? scout.sensors.release : scout.sensors.acquire;
+  if (!scout.detectedPlayer) return;
   const distanceSq = position.distanceToSquared(scout.position);
-  if (distanceSq > trackingRange ** 2) return;
   if (scout.recognizesGunner) {
     const side = scout.dodges % 2 ? -1 : 1;
     closest.set(side * 0.8, scout.dodges % 3 === 1 ? -.7 : .55, 0);
@@ -169,8 +170,10 @@ export function scanIncomingRounds(scout, rounds, debris, smoke) {
   return incoming;
 }
 
-export function updateShipTracking(scout, playerPosition, debris, smoke) {
-  const range = scout.detectedPlayer || scout.detectedIncomingFire ? scout.sensors.release : scout.sensors.acquire;
+export function updateShipTracking(scout, playerPosition, debris, smoke, torpedoSignature = null) {
+  const normalRange = scout.detectedPlayer || scout.detectedIncomingFire ? scout.sensors.release : scout.sensors.acquire;
+  const range = torpedoSignature === 'silent' ? SILENT_DETECTION_RANGE
+    : torpedoSignature === 'exposed' ? Math.max(MAX_TORPEDO_DEPLOYMENT_RANGE, normalRange) : normalRange;
   scout.coveredByDebris = Boolean(traceDebris(debris, scout.position, playerPosition));
   scout.obscuredBySmoke = smokeObscures(smoke, scout.position, playerPosition);
   scout.detectedPlayer = scout.sensorsOnline && !scout.coveredByDebris && !scout.obscuredBySmoke &&
@@ -266,6 +269,21 @@ function advanceEvasion(scout, dt) {
   if (time >= HOLD_START + cooldown) scout.phase = 'cruise';
 }
 
+function advanceWithdrawal(scout, dt) {
+  if (scout.driveOnline) {
+    const acceleration = 26 * scout.maneuverability;
+    withdrawalVelocity.copy(scout.withdrawalDirection).multiplyScalar(scout.withdrawalSpeed).sub(scout.velocity);
+    scout.velocity.add(withdrawalVelocity.clampLength(0, acceleration * dt));
+    bowHeading.copy(FORWARD).applyQuaternion(scout.orientation);
+    bowOrientation.setFromUnitVectors(bowHeading, scout.withdrawalDirection).multiply(scout.orientation);
+    scout.orientation.rotateTowards(bowOrientation, .85 * scout.maneuverability * dt);
+    updateAngularMotion(scout, dt);
+    scout.rcsForce.subVectors(scout.velocity, scout.previousVelocity).applyQuaternion(inverseOrientation)
+      .multiplyScalar(1 / (70 * dt)).clampScalar(-1, 1);
+  }
+  scout.position.addScaledVector(scout.previousVelocity, dt * .5).addScaledVector(scout.velocity, dt * .5);
+}
+
 export function advanceScout(scout, playerPosition, playerVelocity, dt, incomingRound, bowTurnRate = null, threatRadius = THREAT_RADIUS) {
   if (dt <= 0) return;
   scout.previousPosition.copy(scout.position);
@@ -274,6 +292,10 @@ export function advanceScout(scout, playerPosition, playerVelocity, dt, incoming
   scout.boosting = false;
   scout.rcsForce.set(0, 0, 0);
   scout.rcsTorque.set(0, 0, 0);
+  if (scout.withdrawalDirection) {
+    advanceWithdrawal(scout, dt);
+    return;
+  }
   if (bowTurnRate === null) {
     if (scout.phase === 'cruise') planEvasion(scout, playerPosition, playerVelocity, incomingRound, threatRadius);
     if (scout.phase !== 'cruise') advanceEvasion(scout, dt);
