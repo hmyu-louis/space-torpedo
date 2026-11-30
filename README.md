@@ -1,6 +1,6 @@
 # Space Torpedo
 
-**[Play in your browser](https://ambitious-flower-07401db00.6.azurestaticapps.net/)** · Desktop · Single-player
+**[Play in your browser](https://purple-beach-0981f6900.3.azurestaticapps.net/)** · Desktop · Single-player
 
 Pilot a six-degree-of-freedom torpedo or command a Battleship. Ambush warships among drifting wrecks and sink them before they escape. Damage carries over between launches, so you can return with a different loadout.
 
