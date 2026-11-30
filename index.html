@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0a0e16" />
+    <title>Space Torpedo</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/main.js"></script>
+  </head>
+  <body>
+    <canvas id="scene-canvas" aria-label="3D flight view" aria-describedby="flight-input-hint"></canvas>
+    <div id="smoke-haze" aria-hidden="true" hidden></div>
+
+    <main id="garage" class="garage" data-craft="torpedo">
+      <header class="topbar">
+        <div class="wordmark">
+          <span class="wordmark-icon" aria-hidden="true"></span>
+          <span>Space <strong>Torpedo</strong></span>
+        </div>
+
+        <div class="garage-switches">
+          <fieldset class="garage-switch mission-switch">
+            <legend class="visually-hidden">Choose a mission</legend>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="listening-post" checked />
+              <span>Listening Post</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="shield-break" />
+              <span>Shield Break</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="launch-bays" />
+              <span>Launch Bays</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="iron-broadside" />
+              <span>Iron Bastion</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="siege-line" />
+              <span>Siege Line</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="scout-pack" />
+              <span>Scout Pack</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="carrier-group" />
+              <span>Carrier Group</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="battle-line" />
+              <span>Battle Line</span>
+            </label>
+            <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="grand-fleet" />
+              <span>Grand Fleet</span>
+            </label>
+          </fieldset>
+        </div>
+
+        <details class="settings">
+          <summary>Flight settings</summary>
+          <div class="settings-menu">
+            <label class="setting-input">
+              Steering
+              <select id="input-style">
+                <option value="keyboard">Keyboard</option>
+                <option value="mouse">Mouse and keyboard</option>
+              </select>
+            </label>
+            <label class="setting-input">
+              Mouse sensitivity
+              <input id="mouse-sensitivity" type="range" min="0.5" max="1.75" value="1" step="0.05" />
+            </label>
+            <label class="toggle-option">
+              <input id="invert-y" type="checkbox" /> Invert mouse pitch
+            </label>
+            <label class="toggle-option">
+              <input id="reduced-motion" type="checkbox" /> Reduce camera motion
+            </label>
+          </div>
+        </details>
+      </header>
+
+      <section class="mission-intro" aria-labelledby="mission-title">
+        <p id="mission-tag" class="eyebrow mission-tag">Scout intercept</p>
+        <h1 id="mission-title">Listening Post</h1>
+        <p id="mission-objective" class="mission-objective">Chase the Scout and strike an exposed weak point.</p>
+        <p id="garage-ambush-progress" class="garage-ambush-progress" hidden></p>
+      </section>
+
+      <section class="garage-visual" aria-label="3D previews">
+        <div class="preview-pair">
+          <figure class="garage-preview">
+            <div id="torpedo-preview" class="preview-surface" tabindex="0" role="group" aria-label="Rotate your torpedo" aria-describedby="preview-controls"></div>
+            <figcaption class="preview-caption">
+              <span class="eyebrow" id="garage-craft-label">Your torpedo</span>
+              <strong id="garage-torpedo-name">Cannon</strong>
+            </figcaption>
+          </figure>
+          <figure class="garage-preview">
+            <div id="ship-preview" class="preview-surface" tabindex="0" role="group" aria-label="Rotate the target ship" aria-describedby="preview-controls"></div>
+            <figcaption class="preview-caption">
+              <span class="eyebrow">Target hull</span>
+              <strong id="garage-target-name">Scout</strong>
+            </figcaption>
+          </figure>
+        </div>
+        <p id="preview-controls" class="preview-controls">Drag either model to rotate it. Arrow keys work when a preview is focused.</p>
+      </section>
+
+      <form class="garage-console" aria-label="Craft loadout">
+        <fieldset class="part-family">
+          <legend>Craft configuration</legend>
+          <div class="parts torpedo-configurations">
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="armor-piercing" />
+              <span class="part-card">
+                <span class="part-name">Armor-Piercing</span>
+                <span class="part-purpose">Fragile · 3 s of 2× boost</span>
+                <span class="part-detail">132 kg · 60 s burn</span>
+                <span class="part-detail">175 u/s² · 110°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="smoke" />
+              <span class="part-card">
+                <span class="part-name">Smoke</span>
+                <span class="part-purpose">Sensor cover · Shield drain</span>
+                <span class="part-detail">900 u manual · 450 u on hit · 30 s</span>
+                <span class="part-detail">150 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="nuclear" />
+              <span class="part-card">
+                <span class="part-name">High-Explosive</span>
+                <span class="part-purpose">410 u blast · Heavy</span>
+                <span class="part-detail">172 kg · 30 s burn</span>
+                <span class="part-detail">105 u/s² · 70°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="ems" />
+              <span class="part-card">
+                <span class="part-name">EMS</span>
+                <span class="part-purpose">30 s shield or system shutdown</span>
+                <span class="part-detail">320 u pulse · 150 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="mine" />
+              <span class="part-card">
+                <span class="part-name">Mine</span>
+                <span class="part-purpose">8 proximity mines · 90 s</span>
+                <span class="part-detail">280 u blast each · 3 s to arm</span>
+                <span class="part-detail">150 kg · 45 s burn · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="beam" />
+              <span class="part-card">
+                <span class="part-name">Beam</span>
+                <span class="part-purpose">Continuous beam · 2,400 u</span>
+                <span class="part-detail">0.75 kg/s firing</span>
+                <span class="part-detail">136 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="cannon" checked />
+              <span class="part-card">
+                <span class="part-name">Cannon</span>
+                <span class="part-purpose">Heavy rounds · 6,000 u nominal</span>
+                <span class="part-detail">0.55 kg/shot for recoil RCS</span>
+                <span class="part-detail">136 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="scatter" />
+              <span class="part-card">
+                <span class="part-name">Scatter</span>
+                <span class="part-purpose">Five-round spread · 6,000 u nominal</span>
+                <span class="part-detail">0.95 kg/burst for recoil RCS</span>
+                <span class="part-detail">136 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="flak" />
+              <span class="part-card">
+                <span class="part-name">Flak</span>
+                <span class="part-purpose">Proximity shells · 3,600 u nominal</span>
+                <span class="part-detail">75 u burst · 0.85 kg/shot</span>
+                <span class="part-detail">136 kg · 45 s burn</span>
+                <span class="part-detail">145 u/s² · 95°/s turn</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="battleship" />
+              <span class="part-card">
+                <span class="part-name">Battleship</span>
+                <span class="part-purpose">Bridge command · Shielded hull</span>
+                <span class="part-detail">Bow beam · 6,500 u</span>
+                <span class="part-detail">20 heavy cannons · 6,000 u</span>
+              </span>
+            </label>
+          </div>
+          <p class="part-family-note">The built-in booster and RCS draw from the same fuel tank.</p>
+        </fieldset>
+
+        <button id="launch" class="button button-primary launch-button" type="button">
+          <span id="launch-label">Launch torpedo</span>
+          <span class="launch-arrow" aria-hidden="true"></span>
+        </button>
+        <button id="end-ambush" class="button button-quiet" type="button" hidden>End ambush</button>
+        <p id="garage-record" class="garage-record" hidden></p>
+      </form>
+
+      <section class="control-guide" aria-label="Keyboard controls">
+        <div><kbd>W</kbd> Nose down <kbd>S</kbd> Nose up</div>
+        <div><span>Yaw</span><kbd>A</kbd><kbd>D</kbd></div>
+        <div><span>Roll</span><kbd>Q</kbd><kbd>E</kbd></div>
+        <div><span>Translate</span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></div>
+        <div><span>Main boost</span><kbd>Shift</kbd></div>
+        <div><span>Reverse RCS</span><kbd>R</kbd></div>
+        <div><span>Brake to a stop</span><kbd>B</kbd></div>
+        <div class="gunner-only"><span>Fire</span><kbd>Space</kbd></div>
+        <div class="torpedo-only"><span>Trigger warhead</span><kbd>Space</kbd></div>
+        <div class="battleship-only"><span>Fire bow beam</span><kbd>Space</kbd></div>
+        <div class="battleship-only"><span>Fire heavy volley</span><kbd>F</kbd></div>
+        <div class="battleship-only"><span>Switch bridge</span><kbd>Tab</kbd></div>
+        <div><span>Camera</span><kbd>C</kbd></div>
+        <div><span>Toggle zoom</span><kbd>Z</kbd></div>
+        <div><span>Pause</span><kbd>Esc</kbd></div>
+      </section>
+    </main>
+
+    <section id="flight" class="flight" data-view="chase" data-craft="torpedo" aria-label="Flight instruments" hidden>
+      <div id="flight-markers" class="flight-markers" aria-hidden="true">
+        <span id="flight-heavy-reticle" class="flight-marker heavy-reticle" hidden></span>
+      </div>
+      <div class="flight-top">
+        <div class="flight-objective">
+          <p id="flight-mission-title" class="eyebrow">Listening Post</p>
+          <p id="flight-mission-objective">Sink the Scout before it escapes the wreck zone.</p>
+          <button id="warship-button" class="button button-quiet" type="button" aria-keyshortcuts="Y" hidden>
+            <kbd aria-hidden="true">Y</kbd><span class="visually-hidden">Next warship. Tracked:</span><span id="warship-label"></span>
+          </button>
+          <p id="flight-scout-action" class="scout-action" role="status" hidden></p>
+          <p id="flight-defense" class="scout-action" role="status">Hull 2/2</p>
+          <p id="flight-bow-beam" class="scout-action" hidden></p>
+          <p id="flight-player-shield" class="scout-action" hidden></p>
+          <p id="flight-shield" class="scout-action" hidden></p>
+          <p id="flight-smoke" class="scout-action" hidden></p>
+          <p id="flight-mines" class="scout-action" hidden></p>
+          <p id="flight-ems-systems" class="scout-action" hidden></p>
+          <p id="flight-ems-guards" class="scout-action" hidden></p>
+          <p id="flight-ambush-progress" class="scout-action"></p>
+          <p id="flight-escape" class="scout-action"></p>
+          <p id="flight-bay" class="scout-action" hidden></p>
+        </div>
+        <p id="flight-threat" class="flight-threat" role="status" hidden></p>
+        <div class="flight-sidebar">
+          <div class="flight-buttons">
+            <button id="camera-toggle" class="button button-quiet" type="button" aria-label="Switch camera">
+              <kbd aria-hidden="true">C</kbd> <span id="camera-label">Chase</span>
+            </button>
+            <button id="pause-button" class="button button-quiet" type="button">
+              <kbd aria-hidden="true">Esc</kbd> Pause
+            </button>
+          </div>
+          <div class="flight-weapon">
+            <kbd id="flight-weapon-key">Space</kbd>
+            <span class="eyebrow" id="flight-weapon-name">Cannon</span>
+            <strong id="flight-weapon" data-state="ready">Ready</strong>
+            <span id="flight-player-bow" hidden></span>
+            <button id="bridge-deck" class="button button-quiet" type="button" aria-keyshortcuts="Tab" hidden>
+              <kbd aria-hidden="true">Tab</kbd> <span id="bridge-deck-label">Upper guns</span>
+            </button>
+            <span id="flight-double-boost" hidden></span>
+          </div>
+          <figure class="flight-radar">
+            <figcaption class="eyebrow">Radar</figcaption>
+            <canvas id="flight-radar" width="175" height="145" role="img" aria-label="Scout radar"></canvas>
+            <div class="radar-legend" aria-hidden="true">
+              <span id="radar-ship-name">Scout</span><span id="radar-interceptor-name" hidden>Red screen</span>
+              <span id="radar-guard-name" hidden>Blue guards</span>
+              <span id="radar-mine-name" hidden>Mines</span>
+            </div>
+          </figure>
+        </div>
+      </div>
+      <div class="flight-lower">
+        <p id="flight-advice" class="flight-advice" role="status"></p>
+        <aside class="flight-nav" aria-label="Flight navigation">
+          <div class="flight-entry">
+            <span class="eyebrow">Ambush</span>
+            <strong id="flight-ambush">—</strong>
+          </div>
+          <dl class="flight-nav-grid">
+            <div><dt>Fore / aft</dt><dd id="flight-forward">—</dd></div>
+            <div><dt>Lateral</dt><dd id="flight-lateral">—</dd></div>
+            <div><dt>Vertical</dt><dd id="flight-vertical">—</dd></div>
+            <div><dt>Pitch</dt><dd id="flight-pitch">—</dd></div>
+            <div><dt>Bank</dt><dd id="flight-bank">—</dd></div>
+            <div><dt>Brake range</dt><dd id="flight-brake-range">—</dd></div>
+          </dl>
+        </aside>
+        <div class="flight-bottom">
+          <div class="flight-telemetry">
+            <div class="flight-motion">
+              <div class="flight-speed">
+                <span class="eyebrow">Speed</span>
+                <span><strong id="flight-speed">0</strong> <small>u/s</small></span>
+              </div>
+              <div class="flight-mass">
+                <span class="eyebrow">Mass</span>
+                <strong id="flight-mass">150 kg</strong>
+              </div>
+            </div>
+            <div class="flight-condition">
+              <div class="flight-closing">
+                <span class="eyebrow">Closing</span>
+                <strong id="flight-closing">—</strong>
+              </div>
+              <div class="flight-drive">
+                <span class="eyebrow">Drive</span>
+                <strong id="flight-drive">Coasting</strong>
+              </div>
+            </div>
+            <div class="flight-fuel">
+              <div class="fuel-caption"><span class="eyebrow">Fuel</span> <strong id="boost-text">45.0 s</strong></div>
+              <div class="fuel-track" role="meter" aria-label="Fuel remaining" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><div id="boost-fill"></div></div>
+            </div>
+          </div>
+          <p class="flight-input-hint" id="flight-input-hint">W/S pitch · A/D yaw · Q/E roll · Arrows translate · Shift thrust · R reverse · Space attack · B brake · Z zoom</p>
+          <div class="flight-timer">
+            <span class="eyebrow">Elapsed</span>
+            <strong id="flight-time">0.0 s</strong>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pause" class="modal-screen" role="dialog" aria-modal="true" aria-labelledby="pause-title" hidden>
+      <div class="overlay-card pause-card">
+        <p id="pause-mission-title" class="eyebrow">Listening Post</p>
+        <h2 id="pause-title">Paused</h2>
+        <div class="overlay-actions">
+          <button id="resume" class="button button-primary" type="button">Resume flight</button>
+          <button id="pause-refit" class="button button-quiet" type="button">End this launch</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="debrief" class="modal-screen debrief" aria-labelledby="result-title" hidden>
+      <div class="overlay-card debrief-card">
+        <p id="debrief-mission-title" class="eyebrow">Listening Post debrief</p>
+        <h2 id="result-title">Run complete</h2>
+        <p id="result-copy" class="result-copy"></p>
+        <dl class="result-metrics">
+          <div><dt>Score</dt><dd id="result-score">0</dd></div>
+          <div><dt>Ambush time</dt><dd id="result-time">0.0 s</dd></div>
+          <div><dt>Ship damage</dt><dd id="result-hull">0%</dd></div>
+        </dl>
+        <ul id="result-damage" class="result-damage" aria-label="Subsystem damage"></ul>
+        <p id="result-formation" class="result-copy" hidden></p>
+        <div class="overlay-actions">
+          <button id="retry" class="button button-primary" type="button">Choose next torpedo</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="fatal-message" class="fatal-message" role="alert" hidden></div>
+  </body>
+</html>
