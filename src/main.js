@@ -1,14 +1,16 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { MAX_AMBIENT_DRIFT_SPEED, traceDebris } from './debris.js';
-import { FIXED_STEP, MISSIONS, SCOUT, abandonFlight, ambushRecordCraft, blastDistance, blastHullDamage,
-  createAmbushRun, createSchoolFlight, emiDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
-import { FLIGHT_SCHOOL, SCHOOL_DRILL_COUNT, advanceSchoolDrill, createSchoolDrill,
+import { DOGFIGHT, EMI_DURATION, FIXED_STEP, MISSIONS, SCOUT, abandonFlight, ambushRecordCraft, blastDistance, blastHullDamage,
+  createAmbushRun, createFlight, createSchoolFlight, emiDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
+import { FLIGHT_SCHOOL, PRACTICE_DRONE_HITS, SCHOOL_DRILL_COUNT, SCHOOL_TARGETS, advanceSchoolDrill, createSchoolDrill,
   practiceDroneLead, schoolAdvice, schoolProgress } from './flight-school.js';
 import { closingSpeed, interceptTime } from './guidance.js';
-import { interceptorName, vacantScreenSlot } from './interceptor.js';
+import { DUEL_OPPONENT_NAME, INTERCEPTOR_STATS, interceptorName, vacantScreenSlot } from './interceptor.js';
+import { LASER_PRE_AIM } from './laser.js';
 import { MINES_PER_FIELD, MINE_ARM_TIME, MINE_LIFETIME, MINE_LIMIT } from './mines.js';
 import { createRadar } from './radar.js';
 import { createScene } from './scene.js';
+import { shieldDistance, traceShield } from './shield-shape.js';
 import { isActiveWarship, moduleOnline } from './ships.js';
 import { SMOKE_DURATION, smokeObscures } from './smoke.js';
 
@@ -28,11 +30,12 @@ const threatLabels = {
   return: 'returning to its sector',
   search: 'searching last contact',
   chase: 'closing to beam range',
-  'beam-charge': 'beam locked · Strafe',
+  'beam-aim': 'aiming beam',
   'beam-fire': 'beam firing',
+  'beam-intercept-aim': 'point defense aiming',
   'beam-intercept': 'point defense intercepted a round',
 };
-const threatPriority = { 'beam-fire': 4, 'beam-charge': 3, 'beam-intercept': 2, chase: 1 };
+const threatPriority = { 'beam-fire': 5, 'beam-aim': 4, 'beam-intercept': 3, 'beam-intercept-aim': 2, chase: 1 };
 
 function readSave() {
   try {
@@ -47,7 +50,7 @@ const savedMission = saved.mission === 'escort-screen' ? 'launch-bays' : saved.m
 const savedConfiguration = saved.configuration ?? (saved.craft === 'gunner' ? 'gunner' : saved.warhead);
 const configuration = savedConfiguration === 'gunner' ? (saved.weapon === 'cannon' ? 'cannon' : 'beam') : savedConfiguration;
 const records = {};
-const recordLabels = { torpedo: 'Torpedo', battleship: 'Battleship', mixed: 'Mixed craft', ambush: 'Earlier combined' };
+const recordLabels = { torpedo: 'Torpedo', interceptor: 'Interceptor', battleship: 'Battleship', mixed: 'Mixed craft', ambush: 'Earlier combined' };
 
 function recordKey(mission, craft) {
   return `${craft}/${mission}`;
@@ -157,24 +160,77 @@ function attitudeAngle(value, positive, negative) {
   return degrees === 0 ? '0°' : `${Math.abs(degrees)}° ${degrees > 0 ? positive : negative}`;
 }
 
-function createPreview(element, yaw, pitch) {
-  const preview = { element, yaw, pitch, viewport: null };
+const previewAngles = {
+  fleet: { yaw: -.27, pitch: 1.01, zoom: 1 },
+  craft: { yaw: 2.24, pitch: .39, zoom: 1 },
+  ship: { yaw: .91, pitch: .43, zoom: 1 },
+};
+const specNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+const spec = (value) => specNumber.format(value);
+
+function loadoutStats(profile) {
+  const { id, ship, weapon, integrity, boostReserve, radius, dryMass, fuelMass, boostThrust, pitchYawRate, rollRate } = profile;
+  const mass = dryMass + fuelMass;
+  const details = [['Turn / roll', `${Math.round(pitchYawRate * 180 / Math.PI)}°/s · ${Math.round(rollRate * 180 / Math.PI)}°/s`]];
+  const summary = [`${integrity} hull HP`];
+  if (profile.interceptor) {
+    summary.push(`${spec(weapon.range)} u beam`, `${spec(INTERCEPTOR_STATS.maxSpeed)} u/s top speed`);
+    details.push(['Pulse / cooldown', `${INTERCEPTOR_STATS.pulseTime} s · ${INTERCEPTOR_STATS.cooldown} s`],
+      ['Fuel', 'Unlimited'], ['Defense', 'Automatic point defense']);
+    return { summary, details };
+  }
+
+  const range = ship?.bowBeam?.range ?? weapon?.range;
+  if (range) summary.push(`${spec(range)} u ${ship ? 'bow beam' : 'range'}`);
+  else if (id === 'latch') summary.push(`Up to ${profile.latchDuration} s attached`);
+  else if (id === 'armor-piercing') summary.push(`${profile.doubleBoostDuration} s double boost`);
+  else if (id === 'mine') summary.push(`${MINES_PER_FIELD} mines`);
+  else summary.push(`${spec(radius)} u radius`);
+  summary.push(`${boostReserve} s boost reserve`);
+  details.push(['Launch mass / fuel', `${spec(mass)} kg · ${spec(fuelMass)} kg`],
+    ['Launch acceleration', `${Math.round(boostThrust / mass)} u/s²`]);
+  if (ship) {
+    details.push(['Heavy cannons', `${ship.cannons.length} mounts · ${spec(weapon.range)} u range`],
+      ['Shield capacity', spec(ship.shield.capacity)]);
+  } else if (weapon) {
+    const unit = weapon.fuelFlow ? '/s' : weapon.spread ? '/pellet' : '/round';
+    const fuel = weapon.fuelFlow ? `${weapon.fuelFlow} kg/s` : `${weapon.fuelPerShot} kg/${weapon.spread ? 'burst' : 'shot'}`;
+    details.push(['Base hull / shield', `${weapon.hull} hull · ${weapon.shieldDamage ?? 0} shield${unit}`], ['Fuel when firing', fuel]);
+    if (weapon.speed) details.push(['Muzzle speed', `${spec(weapon.speed)} u/s`]);
+    if (weapon.burstRadius) details.push(['Burst radius', `${weapon.burstRadius} u`]);
+    if (weapon.fuelFlow) details.push(['Pre-aim', `${LASER_PRE_AIM} s`]);
+  } else if (id === 'smoke') details.push(['Cloud', `${radius} u manual · ${radius / 2} u on shield impact or shootdown · ${SMOKE_DURATION} s`]);
+  else if (id === 'emi') details.push(['Shutdown', `${EMI_DURATION} s`]);
+  else if (id === 'mine') details.push(['Mine timing', `${MINE_ARM_TIME} s to arm · ${MINE_LIFETIME} s lifetime`], ['Blast radius', `${radius} u per mine`]);
+  else if (profile.doubleBoostDuration && id === 'latch') details.push(['Double boost', `${profile.doubleBoostDuration} s`]);
+  else if (id === 'nuclear') details.push(['Base blast', `${profile.hull} hull · ${profile.shieldDamage} shield`]);
+  return { summary, details };
+}
+
+function createPreview(element, pick) {
+  const preview = { element, orbit: { ...previewAngles.fleet }, viewport: null };
   let drag;
 
   function rotate(horizontal, vertical) {
-    preview.yaw = (preview.yaw + horizontal) % (2 * Math.PI);
-    preview.pitch = (preview.pitch + vertical) % (2 * Math.PI);
+    const { orbit } = preview;
+    orbit.yaw = (orbit.yaw + horizontal) % (2 * Math.PI);
+    orbit.pitch = (orbit.pitch + vertical) % (2 * Math.PI);
   }
+  preview.zoomBy = (factor) => {
+    preview.orbit.zoom = Math.max(.65, Math.min(1.9, preview.orbit.zoom * factor));
+  };
 
   element.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || drag) return;
     element.focus({ preventScroll: true });
     element.setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    element.classList.add('is-dragging');
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moving: false };
   });
   element.addEventListener('pointermove', (event) => {
     if (drag?.id !== event.pointerId) return;
+    if (!drag.moving && Math.hypot(drag.x - event.clientX, drag.y - event.clientY) < 5) return;
+    drag.moving = true;
+    element.classList.add('is-dragging');
     rotate((drag.x - event.clientX) * .012, (event.clientY - drag.y) * .012);
     drag.x = event.clientX;
     drag.y = event.clientY;
@@ -182,11 +238,22 @@ function createPreview(element, yaw, pitch) {
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     element.addEventListener(type, (event) => {
       if (drag?.id !== event.pointerId) return;
+      if (type === 'pointerup' && !drag.moving) pick(event.clientX, event.clientY);
       drag = null;
       element.classList.remove('is-dragging');
     });
   }
+  element.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+    preview.zoomBy(Math.exp(-Math.max(-160, Math.min(160, delta)) * .002));
+  }, { passive: false });
   element.addEventListener('keydown', (event) => {
+    if (event.key === '+' || event.key === '=' || event.key === '-') {
+      event.preventDefault();
+      preview.zoomBy(event.key === '-' ? 1 / 1.18 : 1.18);
+      return;
+    }
     const horizontal = Number(event.key === 'ArrowRight') - Number(event.key === 'ArrowLeft');
     const vertical = Number(event.key === 'ArrowDown') - Number(event.key === 'ArrowUp');
     if (!horizontal && !vertical) return;
@@ -198,8 +265,19 @@ function createPreview(element, yaw, pitch) {
 }
 
 function startGame(scene) {
-  const torpedoPreview = createPreview(byId('torpedo-preview'), 2.24, .39);
-  const shipPreview = createPreview(byId('ship-preview'), .91, .43);
+  const preview = createPreview(byId('garage-preview'), (x, y) => {
+    if (previewMode !== 'fleet' || inspectedShip !== null) return;
+    const index = scene.pickGarageShip(x, y);
+    if (index !== null) inspectShip(index);
+  });
+  const orbits = Object.fromEntries(Object.entries(previewAngles).map(([mode, angle]) => [mode, { ...angle }]));
+  let previewMode = 'fleet';
+  let inspectedShip = null;
+  let previewMission;
+  let previewRun;
+  let previewFleet = [];
+  let fleetSummary = '';
+  let fleetButtons = [];
   let previewConfiguration;
   let phase = 'garage';
   let flight;
@@ -314,42 +392,131 @@ function startGame(scene) {
     scoutAction: byId('flight-scout-action'),
   };
 
+  function defaultPreviewOrbit(mode) {
+    if (mode === 'fleet' && previewFleet.length < 2) return previewAngles.ship;
+    if (mode === 'fleet' && previewMission?.id === 'grand-fleet') return { yaw: -1.4, pitch: .83, zoom: 1 };
+    return previewAngles[mode];
+  }
+
+  function buildFleetPreview(mission, run) {
+    if (previewMission === mission && previewRun === run) return;
+    previewMission = mission;
+    previewRun = run;
+    previewMode = 'fleet';
+    inspectedShip = null;
+    if (run) {
+      previewFleet = run.warships.map((warship) => ({
+        ship: warship.ship, name: warship.name, warship, status: warship.defeated ? 'Sunk' : warship.escaped ? 'Escaped' : '',
+      }));
+    } else if (mission === DOGFIGHT) {
+      previewFleet = [{ name: DUEL_OPPONENT_NAME, red: true, offset: [0, 0, 0] }];
+    } else {
+      const targets = mission === FLIGHT_SCHOOL ? SCHOOL_TARGETS : mission.formation ?? [{ ship: mission.ship ?? SCOUT, offset: [0, 0, 0] }];
+      previewFleet = targets.map(({ ship, name = ship.name, offset }) => ({ ship, name, offset }));
+    }
+    Object.assign(orbits.fleet, defaultPreviewOrbit('fleet'));
+    const classes = new Map();
+    for (const target of previewFleet) {
+      const name = target.ship?.name ?? target.name;
+      classes.set(name, (classes.get(name) ?? 0) + 1);
+    }
+    fleetSummary = Array.from(classes, ([name, count]) => `${count} ${name}${count === 1 ? '' : 's'}`).join(' · ');
+    const active = previewFleet.filter((target) => !target.status).length;
+    if (active < previewFleet.length) fleetSummary += ` · ${active} active`;
+
+    fleetButtons = previewFleet.map((target, index) => {
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = target.status ? `${target.name} · ${target.status}` : target.name;
+      if (target.status) button.dataset.status = target.status;
+      button.addEventListener('click', () => inspectShip(index));
+      item.append(button);
+      return button;
+    });
+    byId('fleet-roster').replaceChildren(...fleetButtons.map((button) => button.parentElement));
+  }
+
+  function syncPreview() {
+    const fleet = previewMode === 'fleet';
+    const focus = fleet && inspectedShip !== null ? previewFleet[inspectedShip] : null;
+    preview.orbit = orbits[focus ? 'ship' : previewMode];
+    for (const mode of ['fleet', 'craft']) {
+      const tab = byId(`preview-${mode}-tab`);
+      tab.setAttribute('aria-selected', String(mode === previewMode));
+      tab.tabIndex = mode === previewMode ? 0 : -1;
+    }
+    byId('garage-preview-panel').setAttribute('aria-labelledby', `preview-${previewMode}-tab`);
+    byId('fleet-roster').hidden = !fleet;
+    byId('show-fleet').hidden = !focus;
+    for (const [index, button] of fleetButtons.entries()) button.setAttribute('aria-pressed', String(index === inspectedShip));
+    const overview = previewMission === FLIGHT_SCHOOL ? 'Training targets' : previewMission === DOGFIGHT ? 'Opponent' : 'Formation';
+    setText(byId('preview-title'), focus?.name ?? (fleet ? overview : previewConfiguration.label));
+    const stats = focus?.warship ? `${Math.floor(focus.warship.scoutDamage)}% hull damage` : '';
+    const description = focus ? [focus.status, stats].filter(Boolean).join(' · ') : fleet ? fleetSummary : '';
+    setText(byId('preview-summary'), description);
+    byId('preview-summary').hidden = !description;
+    preview.element.setAttribute('aria-label', focus ? `Inspect ${focus.name}` : fleet ? 'Rotate the fleet' : `Rotate ${previewConfiguration.label}`);
+    const hint = fleet && !focus ? 'Select a ship to inspect it. ' : '';
+    setText(byId('preview-controls'), `${hint}Drag or use arrow keys to rotate. Scroll or use + and − to zoom.`);
+  }
+
+  function inspectShip(index) {
+    if (!previewFleet[index]) return;
+    if (inspectedShip !== index) Object.assign(orbits.ship, previewAngles.ship);
+    inspectedShip = index;
+    previewMode = 'fleet';
+    syncPreview();
+  }
+
   function updateMission() {
     const mission = MISSIONS[preferences.mission];
     const school = mission === FLIGHT_SCHOOL;
+    const duel = mission === DOGFIGHT;
     const ship = mission.ship ?? SCOUT;
     const ongoing = hasNextLaunch();
-    const preview = ongoing ? ambushRun.flight.warships.find(isActiveWarship) : null;
-    const previewShip = preview?.ship ?? ship;
-    previewConfiguration = getTorpedoConfiguration(school ? 'cannon' : preferences.configuration);
+    const leadActive = ongoing ? ambushRun.flight.warships.find(isActiveWarship) : null;
+    previewConfiguration = getTorpedoConfiguration(school ? 'cannon' : duel ? 'interceptor' : preferences.configuration);
     setText(byId('garage-torpedo-name'), previewConfiguration.label);
+    const { summary, details } = loadoutStats(previewConfiguration);
+    setText(byId('craft-fuel-note'), summary.join(' · '));
+    byId('loadout-specs').replaceChildren(...details.flatMap(([name, value]) => {
+      const term = document.createElement('dt');
+      const definition = document.createElement('dd');
+      term.textContent = name;
+      definition.textContent = value;
+      return [term, definition];
+    }));
     const isGunner = Boolean(previewConfiguration.weapon);
     const isBattleship = Boolean(previewConfiguration.ship);
-    const craft = isBattleship ? 'battleship' : isGunner ? 'gunner' : 'torpedo';
-    setText(byId('garage-craft-label'), isBattleship ? 'Your battleship' : 'Your torpedo');
-    torpedoPreview.element.setAttribute('aria-label', isBattleship ? 'Rotate your battleship' : 'Rotate your torpedo');
-    scene.selectShip(previewShip);
-    setText(byId('garage-target-name'), previewShip.name);
-    byId('radar-interceptor-name').hidden = !ship.interceptorLaunch;
+    const isInterceptor = Boolean(previewConfiguration.interceptor);
+    const craft = isBattleship ? 'battleship' : isInterceptor ? 'interceptor' : isGunner ? 'gunner' : 'torpedo';
+    const craftName = isGunner && !isInterceptor ? 'torpedo' : craft;
+    buildFleetPreview(mission, ongoing ? ambushRun.flight : null);
+    syncPreview();
+    byId('radar-ship-name').hidden = duel;
+    byId('radar-interceptor-name').hidden = !duel && !ship.interceptorLaunch;
+    setText(byId('radar-interceptor-name'), duel ? DUEL_OPPONENT_NAME : 'Red screen');
     byId('radar-guard-name').hidden = !ship.interceptorLaunch;
     const radarLabel = mission.formationLabel ?? ship.name;
     setText(byId('radar-ship-name'), radarLabel);
-    byId('flight-radar').setAttribute('aria-label', `${radarLabel}${ship.interceptorLaunch ? ' and interceptors' : ''} radar`);
+    byId('flight-radar').setAttribute('aria-label', duel ? 'Red Interceptor radar' : `${radarLabel}${ship.interceptorLaunch ? ' and interceptors' : ''} radar`);
     screens.garage.dataset.craft = craft;
     setText(byId('mission-title'), mission.title);
     setText(byId('mission-tag'), mission.tag);
     const shieldPlan = 'Overload the shield, use EMI, or strike while the ship is firing.';
-    const escapeObjective = school ? 'Complete five flight and gunnery drills.'
+    const escapeObjective = school ? 'Complete five flight and gunnery drills.' : duel ? 'Defeat the Red Interceptor.'
       : mission.formation ? 'Intercept the fleet before it completes the crossing.'
       : `Intercept the ${ship.name} before it completes the crossing.`;
     const briefing = mission.briefing ?? shieldPlan;
-    setText(byId('mission-objective'), `${escapeObjective} ${briefing}`);
+    setText(byId('mission-objective'), escapeObjective);
+    setText(byId('mission-briefing-copy'), briefing);
     setText(byId('flight-mission-title'), mission.title);
     setText(byId('flight-mission-objective'), escapeObjective);
     setText(byId('pause-mission-title'), mission.title);
     setText(byId('debrief-mission-title'), `${mission.title} debrief`);
     const garageRecord = byId('garage-record');
-    const recordCraft = ambushRecordCraft(ongoing ? ambushRun.flight.recordCraft : null, isBattleship);
+    const recordCraft = ambushRecordCraft(ongoing ? ambushRun.flight.recordCraft : null, previewConfiguration);
     const categories = recordCraft === 'mixed' ? ['mixed', 'ambush'] : [recordCraft, 'mixed', 'ambush'];
     const recordLines = categories.flatMap((category) => {
       const record = preferences.records[recordKey(mission.id, category)];
@@ -357,8 +524,9 @@ function startGame(scene) {
     });
     garageRecord.hidden = !recordLines.length;
     setText(garageRecord, recordLines.join('\n'));
-    setText(byId('launch-label'), school ? 'Start Flight School' : isBattleship ? 'Deploy battleship' : ongoing ? 'Launch next torpedo' : 'Launch torpedo');
-    byId('craft-configurations').hidden = school;
+    setText(byId('launch-label'), school ? 'Start Flight School' : duel ? 'Launch Dogfight' : isBattleship ? 'Deploy battleship'
+      : ongoing ? `Launch next ${craftName}` : `Launch ${craftName}`);
+    byId('craft-configurations').hidden = school || duel;
     byId('skip-school').hidden = !school;
     const progress = byId('garage-ambush-progress');
     progress.hidden = !ongoing;
@@ -366,13 +534,13 @@ function startGame(scene) {
     for (const choice of document.querySelectorAll('input[name="mission"]')) choice.disabled = ongoing;
     if (ongoing) {
       const previous = ambushRun.flight;
-      const { shield } = preview;
+      const { shield } = leadActive;
       const status = [previous.mission.formation
         ? formationStatus(previous) : `${Math.floor(previous.scoutDamage)}% ship damage`];
-      status.push(`${preview.name} · ${Math.ceil(preview.scout.position.distanceTo(preview.scout.crossingExit)).toLocaleString()} u to far-side exit`);
+      status.push(`${leadActive.name} · ${Math.ceil(leadActive.scout.position.distanceTo(leadActive.scout.crossingExit)).toLocaleString()} u to far-side exit`);
       if (shield?.disabled) status.push('shield generator disabled');
       else if (shield) {
-        const generatorEmi = preview.moduleSuppression['shield-generator'];
+        const generatorEmi = leadActive.moduleSuppression['shield-generator'];
         if (generatorEmi > 0) status.push(`shield generator EMI ${generatorEmi.toFixed(1)} s paused`);
         else if (shield.overloadRemaining > 0) status.push(`shield recovery ${shield.overloadRemaining.toFixed(1)} s paused`);
         else if (shield.suppressed > 1e-8) status.push(`shield EMI ${shield.suppressed.toFixed(1)} s paused`);
@@ -446,6 +614,10 @@ function startGame(scene) {
       startFlight(createSchoolFlight());
       return;
     }
+    if (preferences.mission === DOGFIGHT.id) {
+      startFlight(createFlight('interceptor', DOGFIGHT.id));
+      return;
+    }
     if (!ambushRun) ambushRun = createAmbushRun(preferences.mission);
     const next = launchAmbushTorpedo(ambushRun, preferences.configuration);
     if (next) startFlight(next);
@@ -461,6 +633,7 @@ function startGame(scene) {
     if (!keepZoom) zoomed = false;
     playerShipView = 'bridge';
     flight = next;
+    const duel = Boolean(flight.duelOpponent);
     screens.flight.dataset.craft = flight.craftType;
     screens.flight.dataset.weapon = flight.weapon?.profile.id ?? flight.warhead.id;
     setText(hud.weaponName, flight.weapon?.profile.label ?? flight.warhead.label);
@@ -472,22 +645,27 @@ function startGame(scene) {
     for (const { marker } of interceptorMarkers.values()) marker.remove();
     interceptorMarkers.clear();
     for (const { marker } of fleetMarkers) marker.hidden = true;
+    activeFleetMarkers.length = 0;
     byId('warship-button').hidden = !flight.mission.formation;
-    setText(hud.ambush, `${flight.ambush.label} · ${Math.round(flight.ambushDistance).toLocaleString()} u`);
+    setText(hud.ambush, duel ? `${DOGFIGHT.startingRange.toLocaleString()} u`
+      : `${flight.ambush.label} · ${Math.round(flight.ambushDistance).toLocaleString()} u`);
     hud.threat.hidden = true;
     hud.scoutAction.hidden = true;
     hud.defense.hidden = Boolean(flight.school);
     hud.weaponPanel.hidden = false;
-    hud.escape.hidden = Boolean(flight.school);
+    hud.escape.hidden = Boolean(flight.school) || duel;
     hud.latch.hidden = true;
-    hud.signature.hidden = Boolean(flight.school || flight.capital);
-    setText(byId('flight-nav-label'), flight.school ? 'Training range' : 'Ambush');
-    setText(byId('pause-refit'), flight.school ? 'Restart current drill' : 'End this launch');
+    hud.signature.hidden = Boolean(flight.school || flight.capital || flight.profile.interceptor);
+    setText(byId('flight-nav-label'), flight.school ? 'Training range' : duel ? 'Target range' : 'Ambush');
+    setText(byId('pause-refit'), flight.school ? 'Restart current drill' : duel ? 'Restart duel' : 'End this launch');
     byId('pause-skip-school').hidden = !flight.school;
+    byId('pause-garage').hidden = byId('debrief-garage').hidden = !duel;
     if (flight.school) {
       updateSchoolObjective();
+    } else if (!duel) trackWarship(flight.warships.find(isActiveWarship));
+    if (flight.school || duel) {
       for (const status of [hud.shield, hud.smoke, hud.mines, hud.radarMines, hud.systemsSuppressed, hud.guardsSuppressed, hud.bay, hud.bowBeam]) status.hidden = true;
-    } else trackWarship(flight.warships.find(isActiveWarship));
+    }
     changeScreen('flight', canvas);
     updateCameraLabel();
     captureMouse();
@@ -521,6 +699,8 @@ function startGame(scene) {
 
   function refit() {
     if (!hasNextLaunch()) ambushRun = null;
+    previewMode = 'fleet';
+    inspectedShip = null;
     updateMission();
     changeScreen('garage', byId('launch'));
     releaseMouse();
@@ -535,7 +715,8 @@ function startGame(scene) {
   }
 
   function retry() {
-    if (!flight.school) refit();
+    if (flight.duelOpponent) launch();
+    else if (!flight.school) refit();
     else if (flight.result.success && flight.school.index === SCHOOL_DRILL_COUNT - 1) leaveSchool();
     else endLaunch();
   }
@@ -552,6 +733,10 @@ function startGame(scene) {
   function endLaunch() {
     if (flight.school) {
       startFlight(createSchoolFlight(flight.school.index), true);
+      return;
+    }
+    if (flight.duelOpponent) {
+      startFlight(createFlight('interceptor', DOGFIGHT.id), true);
       return;
     }
     abandonFlight(flight);
@@ -641,13 +826,17 @@ function startGame(scene) {
       finishSchool(time);
       return;
     }
+    if (flight.duelOpponent) {
+      finishDuel(time);
+      return;
+    }
     byId('result-metrics').hidden = false;
     byId('debrief-skip-school').hidden = true;
     const { result, warhead, weapon } = flight;
     const { ship } = result.warship;
     const hitTarget = ship.targets.find((target) => target.id === result.targetId);
     const name = result.warship.name;
-    const craftName = flight.capital ? 'battleship' : 'torpedo';
+    const craftName = flight.capital ? 'battleship' : flight.profile.interceptor ? 'interceptor' : 'torpedo';
     const interceptor = result.interceptor ? interceptorName(result.interceptor) : 'An interceptor';
     const next = hasNextLaunch();
     const timerHint = next ? ' The timer resumes on your next launch.' : '';
@@ -655,13 +844,13 @@ function startGame(scene) {
       fuel: 'The propellant tank emptied.',
       crash: weapon ? `Your ${craftName} collided with the ${name}. Fire from a distance and brake before reaching the hull.`
         : `The Torpedo hit the ${name} before the warhead triggered. Press Space to use it on your approach.`,
-      cannon: `${name} cannon fire depleted your hull integrity. Change your drift when the cannon starts tracking.`,
+      'rapid-cannon': `${name} Rapid Cannon fire depleted your hull integrity. Change your drift when the cannon starts tracking.`,
       'heavy-cannon': `The ${name}’s heavy deck cannons caught your approach. Change your drift during their lock warning.`,
       'ship-flak': `The ${name}’s flak burst near your ${craftName}. Change your drift when the flak turrets lock on.`,
       scatter: `${name} Scatter fire depleted your hull integrity. Strafe when the turret starts tracking.`,
       'ship-beam': `The ${name}’s laser fire depleted your hull integrity. Change your drift during the lock warning.`,
-      'bow-beam': `The Battleship’s bow beam destroyed your ${craftName}. Strafe during the fixed-line warning or take cover behind wreckage.`,
-      'point-defense': `The ${name}’s close defense caught you. Change course at the warning or make a faster pass.`,
+      'bow-beam': `The Battleship’s bow beam destroyed your ${craftName}. Move off its bow while the beam charges.`,
+      'point-defense': `The ${name}’s Rapid Point Defense caught you. Change course at the warning or make a faster pass.`,
       shield: `The ${name}’s shield absorbed the strike. Use EMI, overload the shield, or strike while it is open.`,
       'shield-overload': `The blast overloaded the ${name}’s shield for 30 seconds of flight.${timerHint}`,
       'emi-shield': `EMI shut down the ${name}’s shield for 30 seconds of flight.`,
@@ -683,7 +872,7 @@ function startGame(scene) {
       debris: `Your ${craftName} struck wreckage. Use RCS to drift around debris, or clear a path with ${flight.capital ? 'heavy cannon' : 'Cannon'} fire.`,
       'debris-strike': `Drifting wreckage destroyed the ${name}.`,
       'interceptor-collision': `Your ${craftName} and ${interceptor} were destroyed in the collision.`,
-      'interceptor-beam': `${interceptor} destroyed your ${craftName} with its beam. Strafe when the firing line appears.`,
+      'interceptor-beam': `${interceptor} destroyed your ${craftName} with its beam. Use wreckage for cover or stay outside its 2,000 u range.`,
     };
     let copy = messages[result.kind];
     if (result.friendlyFire) {
@@ -715,10 +904,10 @@ function startGame(scene) {
 
     const resultTitles = { target: 'Weak point damaged', hull: 'Hull breached', 'interceptor-collision': 'Interceptor collision',
       'interceptor-beam': 'Interceptor beam hit', fuel: 'Out of fuel',
-      crash: 'Hull collision', cannon: 'Shot down', 'heavy-cannon': 'Heavy cannon hit', scatter: 'Shot down', 'ship-beam': 'Beam hit',
+      crash: 'Hull collision', 'rapid-cannon': 'Rapid Cannon hit', 'heavy-cannon': 'Heavy cannon hit', scatter: 'Shot down', 'ship-beam': 'Laser hit',
       'bow-beam': 'Bow beam hit',
       'ship-flak': 'Flak hit', boundary: 'Left flight area', debris: 'Wreckage collision', 'debris-strike': 'Wreckage strike',
-      'point-defense': 'Close defense hit', shield: 'Shield blocked', 'shield-overload': 'Shield overloaded',
+      'point-defense': 'Rapid Point Defense hit', shield: 'Shield blocked', 'shield-overload': 'Shield overloaded',
       'emi-shield': 'Shield suppressed', 'emi-systems': 'Systems disabled', 'emi-guards': 'Guard beams disabled',
       'emi-interceptors': 'Interceptor beams disabled', 'emi-blocked': 'EMI pulse blocked',
       'emi-miss': 'EMI pulse missed', recalled: 'Launch ended',
@@ -745,7 +934,7 @@ function startGame(scene) {
     setText(byId('result-score'), result.medal ? `${result.medal} · ${result.score} pts` : '—');
     setText(byId('result-hull'), `${Math.floor(result.hullDamage)}%`);
     setText(byId('result-time'), `${flight.time.toFixed(1)} s`);
-    setText(byId('retry'), next ? (flight.capital ? 'Choose next craft' : 'Choose next torpedo') : 'Plan new ambush');
+    setText(byId('retry'), next ? 'Choose next craft' : 'Plan new ambush');
     updateFuelGauge();
 
     const damageRows = result.damage.map((entry) => {
@@ -767,6 +956,27 @@ function startGame(scene) {
       updateMission();
     }
 
+    debriefStart = time;
+    changeScreen('debrief', byId('retry'));
+    releaseMouse();
+    clearInput();
+  }
+
+  function finishDuel(time) {
+    const { result, duelOpponent } = flight;
+    const collision = result.kind === 'interceptor-collision';
+    const outcome = result.success ? 'You win' : result.kind === 'duel-draw' || collision ? 'Draw' : 'You lose';
+    const reason = result.kind === 'duel-wreck' ? 'The Red Interceptor crashed into wreckage.'
+      : result.success ? 'You destroyed the Red Interceptor.'
+      : collision ? 'Both fighters were destroyed in the collision.'
+      : result.kind === 'duel-draw' ? 'Both fighters landed a final hit at the same time.'
+      : result.kind === 'boundary' ? 'Your interceptor left the arena.'
+      : result.kind === 'debris' ? 'Your interceptor crashed into wreckage.'
+      : 'The Red Interceptor shot you down.';
+    setText(byId('result-title'), outcome);
+    setText(byId('result-copy'), `${reason} ${flight.time.toFixed(1)} s · Green hull ${flight.integrity}/${flight.maxIntegrity} · Red hull ${duelOpponent.integrity}/${INTERCEPTOR_STATS.integrity}`);
+    for (const id of ['result-metrics', 'result-damage', 'result-formation', 'debrief-skip-school']) byId(id).hidden = true;
+    setText(byId('retry'), 'Rematch');
     debriefStart = time;
     changeScreen('debrief', byId('retry'));
     releaseMouse();
@@ -902,42 +1112,50 @@ function startGame(scene) {
         const closing = roundOffset.dot(roundMotion);
         if (closing <= 0) return false;
         const nearest = Math.min(round.lifetime, closing / roundMotion.lengthSq());
-        const reach = flight.capital?.shield.radius ?? 18;
-        if (roundOffset.addScaledVector(roundMotion, -nearest).lengthSq() > reach ** 2) return false;
+        if (flight.capital) {
+          const end = roundOffset.copy(round.position).addScaledVector(roundMotion, nearest);
+          if (traceShield(round.position, end, flight.capital.shield, renderPosition, renderOrientation, 0, true) === null) return false;
+        } else if (roundOffset.addScaledVector(roundMotion, -nearest).lengthSq() > 18 ** 2) return false;
       }
       return !smokeObscures(flight.smoke, renderPosition, round.position);
     });
-    const beamName = ship.heavyCannons ? 'laser' : 'beam';
-    const firingShip = flight.warships.find((warship) => isActiveWarship(warship) && warship.beamDefense?.beams?.length);
+    const firingShip = flight.warships.find((warship) => isActiveWarship(warship) && warship.beamDefense?.phase === 'burst' && warship.beamDefense.beams?.length);
+    const interceptingShip = flight.warships.find((warship) => isActiveWarship(warship) && warship.beamDefense?.intercepts?.length);
     const lockingShip = flight.warships.find((warship) => isActiveWarship(warship) && warship !== trackedWarship &&
       (warship.flakDefense?.phase === 'tracking' || warship.beamDefense?.phase === 'tracking' ||
-        warship.scatterDefense?.phase === 'tracking' || warship.defense.phase === 'tracking'));
+        warship.scatterDefense?.phase === 'tracking' || warship.defense.phase === 'tracking' || warship.defense.phase === 'locked'));
     let alert = '';
-    if (firingShip) alert = `${firingShip.name} ${firingShip.ship.heavyCannons ? 'laser' : 'beam'} firing`;
-    else if (incoming('point-defense')) alert = 'Incoming close fire';
+    if (flight.capital?.beamDefense.intercepts?.length) alert = flight.capital.beamDefense.intercepts.some((beam) => !beam.warning)
+      ? 'Own laser intercepting a cannon round' : 'Own laser aiming at a cannon round';
+    else if (interceptingShip) alert = interceptingShip.beamDefense.intercepts.some((beam) => !beam.warning)
+      ? `${interceptingShip.name} laser intercepting a cannon round` : `${interceptingShip.name} laser aiming at a cannon round`;
+    else if (firingShip) alert = `${firingShip.name} laser firing`;
+    else if (incoming('point-defense')) alert = 'Incoming Rapid Point Defense';
     else if (wreckDefense.holdFire) alert = `${name} holding fire for wreckage`;
     else if (flight.time - wreckDefense.lastShotAt < 1) alert = `${name} clearing wreckage`;
     else if (flakDefense?.phase === 'tracking') alert = `${name} flak locking`;
     else if (incoming('ship-flak')) alert = 'Incoming flak shells';
-    else if (beamDefense?.phase === 'tracking') alert = `${name} ${beamName} locking`;
-    else if (pointDefense.phase === 'intercept') alert = 'Point defense engaging your rounds';
-    else if (pointDefense.phase === 'tracking') alert = 'Point defense locking';
+    else if (beamDefense?.phase === 'tracking') alert = `${name} laser locking`;
+    else if (pointDefense.interceptBolts.length) alert = 'Rapid Point Defense engaging your rounds';
+    else if (pointDefense.phase === 'tracking') alert = 'Rapid Point Defense locking';
     else if (scatterDefense?.phase === 'tracking') alert = `${name} Scatter locking`;
-    else if (defense.phase === 'tracking') alert = `${name} ${ship.heavyCannons ? 'deck cannons' : 'cannon'} locking`;
+    else if (defense.phase === 'locked') alert = `${name} ${ship.heavyCannons ? 'deck cannons' : 'Rapid Cannons'} locked`;
+    else if (defense.phase === 'tracking') alert = `${name} ${ship.heavyCannons ? 'deck cannons' : 'Rapid Cannon'} locking`;
     else if (incoming('heavy-cannon')) alert = 'Incoming heavy cannon rounds';
     else if (incoming('scatter')) alert = 'Incoming Scatter';
-    else if (incoming('scout')) alert = 'Incoming cannon rounds';
+    else if (incoming('rapid-cannon')) alert = 'Incoming Rapid Cannon rounds';
+    else if (lockingShip?.defense.phase === 'locked') alert = `${lockingShip.name} ${lockingShip.ship.heavyCannons ? 'deck cannons' : 'Rapid Cannons'} locked`;
     else if (lockingShip) {
       const battery = lockingShip.flakDefense?.phase === 'tracking' ? 'flak'
-        : lockingShip.beamDefense?.phase === 'tracking' ? (lockingShip.ship.heavyCannons ? 'laser' : 'beam')
+        : lockingShip.beamDefense?.phase === 'tracking' ? 'laser'
           : lockingShip.scatterDefense?.phase === 'tracking' ? 'Scatter'
-            : (lockingShip.ship.heavyCannons ? 'deck cannons' : 'cannon');
+            : (lockingShip.ship.heavyCannons ? 'deck cannons' : 'Rapid Cannon');
       alert = `${lockingShip.name} ${battery} locking`;
     }
     else if (shield?.active && trackedWarship.emiHoldRemaining > 0) alert = 'Holding fire · EMI threat';
     else if (flight.time - flight.lastDebrisBumpAt < 1.1) alert = 'Wreckage bump';
     else if (trackedWarship.scout.detectedPlayer) alert = `${name} tracking`;
-    hud.defense.dataset.alert = alert ? 'active' : 'idle';
+    hud.defense.dataset.alert = alert || integrity < maxIntegrity ? 'active' : 'idle';
     setText(hud.defense, `Hull ${integrity}/${maxIntegrity}${alert ? ` · ${alert}` : ''}`);
     const bowDefense = bowShip?.bowDefense;
     const bowTarget = bowShip?.ship.bowBeam?.targetId;
@@ -945,12 +1163,13 @@ function startGame(scene) {
     const bowEmi = bowTarget ? bowShip.moduleSuppression[bowTarget] : 0;
     hud.bowBeam.hidden = !bowDefense || (!bowDisabled && !bowEmi && bowDefense.phase === 'idle' && bowDefense.timer <= 0);
     if (!hud.bowBeam.hidden) {
-      const { phase, timer } = bowDefense;
+      const { phase, timer, wreckTarget } = bowDefense;
+      const purpose = wreckTarget ? ' · clearing wreckage' : '';
       hud.bowBeam.dataset.phase = phase;
       setText(hud.bowBeam, bowDisabled ? 'Bow beam disabled' : bowEmi > 0 ? `Bow emitter EMI · ${bowEmi.toFixed(1)} s`
-        : phase === 'burst' ? 'Bow beam firing'
-          : phase === 'tracking' ? `Bow beam charging · ${(timer + bowShip.ship.bowBeam.lockTime).toFixed(1)} s`
-            : phase === 'locked' ? `Bow beam locked · ${timer.toFixed(1)} s` : `Bow beam cooling · ${timer.toFixed(1)} s`);
+        : phase === 'burst' ? `Bow beam firing${purpose}`
+          : phase === 'tracking' ? `Bow beam ${bowDefense.beam?.locked ? 'aim locked' : 'charging'} · ${timer.toFixed(1)} s${purpose}`
+            : `Bow beam cooling · ${timer.toFixed(1)} s`);
     }
     hud.shield.hidden = !shield;
     if (shield) {
@@ -1032,9 +1251,9 @@ function startGame(scene) {
       });
       marker.classList.toggle('is-obscured', contact.obscured || obstructed || Boolean(traceDebris(flight.debris, scene.cameraPosition, interceptorPoint)));
       const name = compact ? interceptor.id : interceptorName(interceptor);
-      const armor = flight.gunner ? ` · ${Math.ceil(interceptor.integrity * 10) / 10}/2` : '';
+      const armor = flight.gunner ? ` · ${Math.ceil(interceptor.integrity * 10) / 10}/${INTERCEPTOR_STATS.integrity}` : '';
       const attack = interceptor.beamSuppression > 0 ? ` · EMI ${Math.ceil(interceptor.beamSuppression)} s`
-        : interceptor.beam?.pointDefense ? ' · PD' : interceptor.beam ? ' · Beam' : '';
+        : interceptor.beam?.warning ? ' · Aiming' : interceptor.beam?.pointDefense ? ' · PD' : interceptor.beam ? ' · Beam' : '';
       setText(label, contact.obscured ? `${name} · Last known` : `${name}${armor}${attack} · ${Math.ceil(entry.distance)} u`);
       positionMarker(marker, scene.project(interceptorPoint), true, entry);
       activeInterceptorMarkers.push(entry);
@@ -1072,9 +1291,11 @@ function startGame(scene) {
     const phase = threat.phase;
     hud.threat.dataset.squadron = threat.guardShip ? 'guard' : 'screen';
     if (hud.threat.dataset.phase !== phase) hud.threat.dataset.phase = phase;
-    const status = threat.beam?.mineDefense ? 'cleared a mine'
+    const status = threat.duel && phase === 'chase' && threat.contact === 'search' ? 'searching around wreckage'
+      : threat.duel && threat.beamCooldown > .05 ? `reloading · ${threat.beamCooldown.toFixed(1)} s`
+      : threat.duel && phase === 'chase' ? 'maneuvering' : threat.beam?.mineDefense ? 'cleared a mine'
       : phase === 'chase' && threat.contact === 'search' ? threatLabels.search : threatLabels[phase];
-    setText(hud.threat, `${visibleCount} active · ${threat.guardShip ? 'Blue guard' : 'Red screen'} ${status}`);
+    setText(hud.threat, threat.duel ? `${DUEL_OPPONENT_NAME} · ${status}` : `${visibleCount} active · ${interceptorName(threat)} ${status}`);
   }
 
   function placeContactLabels() {
@@ -1202,13 +1423,14 @@ function startGame(scene) {
 
   function updateFuelGauge() {
     const { fuelCapacity, fuelRemaining, boostRemaining } = flight;
-    const fraction = Math.max(0, Math.min(1, fuelRemaining / fuelCapacity));
-    const display = `${(boostRemaining > 0 ? Math.max(0.1, boostRemaining) : 0).toFixed(1)} s`;
+    const unlimited = flight.profile.interceptor;
+    const fraction = unlimited ? 1 : Math.max(0, Math.min(1, fuelRemaining / fuelCapacity));
+    const display = unlimited ? 'Unlimited' : `${(boostRemaining > 0 ? Math.max(0.1, boostRemaining) : 0).toFixed(1)} s`;
     setText(hud.boost, display);
     hud.fill.style.width = `${100 * fraction}%`;
     const meter = hud.fill.parentElement;
     meter.setAttribute('aria-valuenow', String(Math.round(100 * fraction)));
-    meter.setAttribute('aria-valuetext', `${display} of booster burn`);
+    meter.setAttribute('aria-valuetext', unlimited ? 'No fuel limit' : `${display} of booster burn`);
   }
 
   function updateFlightInstruments(brakingDistance) {
@@ -1222,7 +1444,7 @@ function startGame(scene) {
     setText(hud.bank, attitudeAngle(-attitude.z, 'R', 'L'));
     setText(hud.brakeRange, brakingDistance === null ? '—' : `${Math.ceil(brakingDistance)} u`);
 
-    if (flight.school) return;
+    if (flight.school || flight.duelOpponent) return;
 
     const { scout, name } = trackedWarship;
     const { friendlyFire, debrisImpact, lastEscape } = flight;
@@ -1255,19 +1477,29 @@ function startGame(scene) {
       : action ? `${name} ${action}` : '');
   }
 
-  function updateWeaponStatus(obscured) {
+  function updateWeaponStatus(obscured, shieldGap = Infinity) {
     const { warhead, weapon } = flight;
+    if (flight.profile.interceptor) {
+      const { beam, cooldown } = weapon;
+      const status = beam?.warning ? (beam.pointDefense ? 'Point defense aiming' : 'Aiming')
+        : beam?.pointDefense ? 'Intercepting round'
+        : beam ? 'Firing' : cooldown > 0 ? `Cooling · ${cooldown.toFixed(1)} s` : 'Ready';
+      noseMarker.classList.toggle('is-firing', Boolean(beam && !beam.warning));
+      hud.weapon.dataset.state = beam && !beam.warning ? 'hit' : beam || cooldown > 0 ? 'cooling' : 'ready';
+      setText(hud.weapon, !beam?.warning && weapon.hitFlash > 0 && weapon.hitSummary ? weapon.hitSummary : status);
+      return;
+    }
     const { shield, ship, bayShutter, name, scoutDamage } = trackedWarship;
     if (flight.capital) {
       const { bowDefense: bow, defense, shield: ownShield } = flight.capital;
-      const ready = defense.mounts.length;
+      const ready = defense.ready;
       noseMarker.classList.toggle('is-firing', bow.phase === 'firing');
       hud.heavyReticle.dataset.ready = String(weapon.cooldown <= 0 && ready > 0);
       hud.weapon.dataset.state = weapon.cooldown > 0 ? 'cooldown' : ready ? 'ready' : 'cooling';
       setText(hud.weapon, weapon.hitFlash > 0 && weapon.hitSummary ? weapon.hitSummary
         : weapon.cooldown > 0 ? `Reloading · ${weapon.cooldown.toFixed(1)} s` : ready ? `${ready} turrets ready` : 'No clear guns');
       const bowStatus = bow.phase === 'firing' ? 'firing' : bow.phase === 'disabled' ? 'emitter disabled'
-        : bow.phase === 'charging' ? `charging · ${bow.timer.toFixed(1)} s`
+        : bow.phase === 'charging' ? `${bow.beam?.locked ? 'aim locked' : 'charging'} · ${bow.timer.toFixed(1)} s`
           : bow.phase === 'cooldown' ? `cooling · ${bow.timer.toFixed(1)} s` : 'ready';
       setText(hud.playerBow, `Space · Bow beam ${bowStatus}`);
       const charge = shieldChargeLabel(ownShield);
@@ -1277,17 +1509,18 @@ function startGame(scene) {
       setText(hud.playerShield, `Own shield ${charge} · ${shieldStatus}`);
       return;
     }
-    noseMarker.classList.toggle('is-firing', Boolean(weapon?.beam || weapon?.recoil));
+    noseMarker.classList.toggle('is-firing', Boolean(weapon?.beam && !weapon.beam.warning || weapon?.recoil));
     if (weapon) {
       const { profile } = weapon;
       const hasHit = weapon.hitFlash > 0;
       const lowFuel = profile.fuelPerShot && flight.fuelRemaining < profile.fuelPerShot;
-      const active = Boolean(weapon.beam || weapon.recoil);
+      const aiming = Boolean(weapon.beam?.warning);
+      const active = Boolean(weapon.beam && !aiming || weapon.recoil);
       const ready = !lowFuel && weapon.cooldown <= 0;
-      const status = lowFuel ? 'Low fuel' : active ? 'Firing' : hasHit ? 'Hit' : ready ? 'Ready' : 'Cycling';
-      hud.weapon.dataset.state = lowFuel ? 'cooling' : active || hasHit ? 'hit' : ready ? 'ready' : 'cooling';
+      const status = lowFuel ? 'Low fuel' : aiming ? 'Aiming' : active ? 'Firing' : hasHit ? 'Hit' : ready ? 'Ready' : 'Cycling';
+      hud.weapon.dataset.state = lowFuel || aiming ? 'cooling' : active || hasHit ? 'hit' : ready ? 'ready' : 'cooling';
       const damage = Math.floor(scoutDamage);
-      setText(hud.weapon, !lowFuel && hasHit && weapon.hitSummary ? weapon.hitSummary : obscured ? status : `${status} · ${name} ${damage}%`);
+      setText(hud.weapon, !aiming && !lowFuel && hasHit && weapon.hitSummary ? weapon.hitSummary : obscured ? status : `${status} · ${name} ${damage}%`);
       return;
     }
 
@@ -1295,12 +1528,10 @@ function startGame(scene) {
       hud.weapon.dataset.state = 'ready';
       setText(hud.weapon, `Deploy ${MINES_PER_FIELD} mines`);
     } else if (warhead.id === 'smoke') {
-      const shieldGap = shield?.active ? Math.abs(renderPosition.distanceTo(scoutPosition) - shield.radius) : Infinity;
       hud.weapon.dataset.state = 'ready';
-      setText(hud.weapon, !obscured && shieldGap <= warhead.radius ? 'Shield in smoke range' : `Ready · ${warhead.radius} u radius`);
+      setText(hud.weapon, !obscured && Math.abs(shieldGap) <= warhead.radius ? 'Shield in smoke range' : `Ready · ${warhead.radius} u radius`);
     } else if (warhead.doubleBoostDuration) {
-      const inside = warhead.id !== 'latch' && !obscured && shield?.active &&
-        renderPosition.distanceToSquared(scoutPosition) < shield.radius ** 2;
+      const inside = warhead.id !== 'latch' && !obscured && shieldGap < 0;
       const shieldStatus = inside ? ' · Inside shield' : !obscured && shield?.active ? ' · Shield up' : '';
       hud.weapon.dataset.state = flight.armed ? 'ready' : 'cooling';
       setText(hud.weapon, `${flight.armed ? 'Armed' : 'Safe'}${shieldStatus}`);
@@ -1312,7 +1543,6 @@ function startGame(scene) {
       const distance = emi ? emiDistance(renderPosition, scoutPosition, scoutOrientation, trackedWarship)
         : blastDistance(renderPosition, scoutPosition, scoutOrientation, ship, bayShutter?.closed);
       const inRange = distance <= warhead.radius;
-      const shieldGap = shield?.active ? renderPosition.distanceTo(scoutPosition) - shield.radius : Infinity;
       const inside = shieldGap < 0;
       const blocked = shield?.active && !inside;
       const shieldInBlastRange = warhead.shieldDamage && blocked && shieldGap <= warhead.radius;
@@ -1368,7 +1598,9 @@ function startGame(scene) {
 
     if (school.target) {
       updateWeaponStatus(false);
-      if (school.index === 4) setText(hud.weapon, `${Math.floor(scoutDamage / 50)} / 2 hits`);
+      if (school.index === SCHOOL_DRILL_COUNT - 1) {
+        setText(hud.weapon, `${Math.floor(scoutDamage / (100 / PRACTICE_DRONE_HITS))} / ${PRACTICE_DRONE_HITS} hits`);
+      }
     } else noseMarker.classList.remove('is-firing');
     updateFlightInstruments(null);
     updateFlightReadouts();
@@ -1390,6 +1622,10 @@ function startGame(scene) {
       updateSchoolHud(alpha);
       return;
     }
+    if (flight.duelOpponent) {
+      updateDuelHud(alpha);
+      return;
+    }
     if (!isActiveWarship(trackedWarship)) cycleWarship();
     const { scout, ship, shield, name, pointDefense, flakDefense, beamDefense, defense } = trackedWarship;
     scoutPosition.lerpVectors(scout.previousPosition, scout.position, alpha);
@@ -1401,8 +1637,11 @@ function startGame(scene) {
     updateShipLabels(alpha, contact);
     scoutOffset.subVectors(scoutPosition, renderPosition);
     const range = scoutOffset.length();
-    const weaponRange = flight.weapon && shield?.active ? Math.max(0, range - shield.radius) : range;
-    updateWeaponStatus(contact.obscured);
+    const shieldGap = shield?.active ? shieldDistance(renderPosition, shield, scoutPosition, scoutOrientation) : Infinity;
+    const shieldEntry = flight.weapon && shield?.active && shieldGap >= 0
+      ? traceShield(renderPosition, scoutPosition, shield, scoutPosition, scoutOrientation) : null;
+    const weaponRange = range * (shieldEntry ?? 1);
+    updateWeaponStatus(contact.obscured, shieldGap);
 
     relativeVelocity.subVectors(flight.velocity, scout.velocity);
     front.set(0, 0, -1).applyQuaternion(renderOrientation);
@@ -1410,7 +1649,8 @@ function startGame(scene) {
     const relativeSpeed = relativeVelocity.length();
     brakeDirection.copy(relativeVelocity).multiplyScalar(-1).normalize();
     let brakingDistance = null;
-    if (!contact.obscured && closing > 0 && flight.fuelRemaining > 0) {
+    const canBoost = flight.boostRemaining > 0;
+    if (!contact.obscured && closing > 0 && canBoost) {
       const flipSeconds = front.angleTo(brakeDirection) / flight.profile.pitchYawRate + 0.25;
       const acceleration = flight.profile.boostThrust / flight.mass;
       brakingDistance = closing * (flipSeconds + relativeSpeed / (2 * acceleration));
@@ -1433,7 +1673,7 @@ function startGame(scene) {
       positionMarker(driftMarker, scene.project(aimPoint), true);
     }
 
-    brakeMarker.hidden = contact.obscured || relativeSpeed < 20 || flight.fuelRemaining <= 0;
+    brakeMarker.hidden = contact.obscured || relativeSpeed < 20 || !canBoost;
     if (!brakeMarker.hidden) {
       brakeMarker.classList.toggle('is-urgent', criticalClosing);
       aimPoint.copy(renderPosition).addScaledVector(brakeDirection, aimDistance);
@@ -1476,11 +1716,9 @@ function startGame(scene) {
     const bowDefense = bowShip?.bowDefense;
     updateThreat(alpha, bowShip, contact.obscured);
 
-    const shieldGap = shield?.active ? renderPosition.distanceTo(scoutPosition) - shield.radius : Infinity;
     let advice = '';
     if (flight.boundaryWarning) advice = 'You’re leaving the flight area · Turn and thrust toward the fleet';
-    else if (bowDefense?.phase === 'locked') advice = 'Bow beam locked · Thrust sideways out of the firing line';
-    else if (bowDefense?.phase === 'tracking') advice = 'Bow beam charging · Prepare to strafe or take cover';
+    else if (!bowDefense?.wreckTarget && bowDefense?.phase === 'tracking') advice = 'Bow beam charging · Move off the bow';
     else if (flight.capital) advice = flight.capital.bowDefense.phase === 'charging' ? 'Keep the bow marker on your target'
       : sortieTime < 6 ? 'Aim with the mouse · F fires the active deck · Tab switches decks' : '';
     else if (mouseStatus === 'pending') advice = 'Capturing mouse…';
@@ -1492,11 +1730,11 @@ function startGame(scene) {
     else if (sortieTime < 6 && flight.speed <= MAX_AMBIENT_DRIFT_SPEED && front.dot(scoutOffset) < .8 * range) advice = 'Use the radar to turn toward the ship before boosting';
     else if (sortieTime < 2 && flight.speed <= MAX_AMBIENT_DRIFT_SPEED) advice = hasDoubleBoost
       ? 'Hold Shift to boost or Space for double thrust' : 'Hold Shift to start your approach';
-    else if (ship.rapidPointDefense && pointDefense.phase === 'tracking') {
-      advice = hasDoubleBoost ? 'Point defense lock · Change drift or hold Space for double boost' : 'Point defense lock · Change your drift';
+    else if (pointDefense.phase === 'tracking') {
+      advice = hasDoubleBoost ? 'Rapid Point Defense lock · Change drift or hold Space for double boost' : 'Rapid Point Defense lock · Change your drift';
     } else if (flakDefense?.phase === 'tracking') {
       advice = 'Flak lock · Thrust sideways to evade the burst';
-    } else if (ship.heavyCannons && beamDefense?.phase === 'tracking') {
+    } else if (beamDefense?.phase === 'tracking') {
       advice = 'Laser lock · Change your drift';
     } else if (ship.heavyCannons && defense.phase === 'tracking') {
       advice = 'Deck cannons locking · Change your drift';
@@ -1512,7 +1750,9 @@ function startGame(scene) {
       interceptor.position.distanceToSquared(renderPosition) <= flight.weapon.profile.range ** 2)) {
       advice = 'Flak · Lead an interceptor and hold Space for proximity fire';
     } else if (flight.gunner && weaponRange > flight.weapon.profile.range) advice = 'Out of weapon range · Boost to close the gap';
-    else if (flight.gunner && sortieTime < 4) advice = flight.weapon.profile.speed
+    else if (flight.profile.interceptor && !flight.weapon.beam && flight.weapon.cooldown <= 0) {
+      advice = 'Interceptor beam · Aim at the target and press Space to fire';
+    } else if (flight.gunner && sortieTime < 4) advice = flight.weapon.profile.speed
       ? 'Aim ahead of a moving ship and hold Space to fire' : 'Aim the reticle at a target and hold Space to fire';
     else if (!flight.gunner && closing < -60 && range > 350) advice = `Range opening · Aim back toward ${name} and burn`;
     else if (!flight.gunner && criticalClosing) advice = 'Brake window · Aim at magenta and burn if you need more time';
@@ -1522,6 +1762,42 @@ function startGame(scene) {
       ? 'Pass within blast range, then press Space'
       : hasDoubleBoost ? 'Tap Space to arm · Hold Space for double boost' : 'Use Shift to boost toward the ship';
     setText(hud.advice, advice);
+    placeContactLabels();
+  }
+
+  function updateDuelHud(alpha) {
+    const { duelOpponent } = flight;
+    scoutPosition.lerpVectors(duelOpponent.previousPosition, duelOpponent.position, alpha);
+    scoutOffset.subVectors(scoutPosition, renderPosition);
+    const range = scoutOffset.length();
+    relativeVelocity.subVectors(flight.velocity, duelOpponent.velocity);
+    const closing = Math.round(closingSpeed(scoutOffset, relativeVelocity));
+    setText(hud.closing, `${closing > 0 ? '+' : ''}${closing} u/s`);
+    hud.closing.dataset.state = closing < 0 ? 'opening' : 'closing';
+    front.set(0, 0, -1).applyQuaternion(renderOrientation);
+    aimPoint.copy(renderPosition).addScaledVector(front, Math.max(65, range));
+    positionMarker(noseMarker, scene.project(aimPoint), false);
+    driftMarker.hidden = flight.speed <= .1;
+    if (!driftMarker.hidden) {
+      aimPoint.copy(renderPosition).addScaledVector(flight.travel, Math.max(65, range));
+      positionMarker(driftMarker, scene.project(aimPoint), true);
+    }
+    const remaining = Math.max(0, Math.ceil(flight.mission.boundaryRadius - flight.position.length()));
+    const covered = traceDebris(flight.debris, renderPosition, scoutPosition, INTERCEPTOR_STATS.beamRadius);
+    setText(hud.ambush, `${Math.ceil(range).toLocaleString()} u`);
+    setText(hud.defense, `Green hull ${flight.integrity}/${flight.maxIntegrity}`);
+    hud.defense.dataset.alert = flight.integrity < flight.maxIntegrity ? 'active' : 'idle';
+    setText(hud.ambushProgress, `Red hull ${duelOpponent.integrity}/${INTERCEPTOR_STATS.integrity}`);
+    setText(hud.advice, flight.boundaryWarning ? `Arena edge · ${remaining.toLocaleString()} u · Turn back`
+      : covered ? 'Wreckage between fighters'
+        : range > INTERCEPTOR_STATS.beamRange ? 'Close to 2,000 u to fire'
+        : flight.weapon.cooldown > 0 ? 'Strafe while your beam reloads' : 'Line up the Red Interceptor and press Space');
+    const rotation = mouseStatus === 'locked' ? 'Mouse rotate' : 'WASD/QE rotate';
+    setText(hud.inputHint, `${rotation} · Arrows thrust · Shift boost · R reverse · Space fire · B brake · C camera · Z zoom`);
+    updateWeaponStatus(false);
+    updateFlightInstruments(null);
+    updateFlightReadouts();
+    updateInterceptorThreat(alpha);
     placeContactLabels();
   }
 
@@ -1551,9 +1827,8 @@ function startGame(scene) {
         updateRadar(time);
       }
     } else if (phase === 'garage') {
-      torpedoPreview.viewport = torpedoPreview.element.getBoundingClientRect();
-      shipPreview.viewport = shipPreview.element.getBoundingClientRect();
-      scene.renderGarage(previewConfiguration, torpedoPreview, shipPreview, ambushRun?.flight);
+      preview.viewport = preview.element.getBoundingClientRect();
+      scene.renderGarage(previewConfiguration, preview, previewFleet, previewMode, inspectedShip);
     } else if (phase === 'debrief') {
       if (debriefStart === undefined) debriefStart = time;
       scene.renderDebrief(flight, time - debriefStart, preferences.reducedMotion);
@@ -1564,6 +1839,30 @@ function startGame(scene) {
 
     requestAnimationFrame(frame);
   }
+
+  for (const mode of ['fleet', 'craft']) {
+    const tab = byId(`preview-${mode}-tab`);
+    tab.addEventListener('click', () => {
+      previewMode = mode;
+      syncPreview();
+    });
+    tab.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      previewMode = event.key === 'Home' ? 'fleet' : event.key === 'End' ? 'craft' : mode === 'fleet' ? 'craft' : 'fleet';
+      syncPreview();
+      byId(`preview-${previewMode}-tab`).focus();
+    });
+  }
+  byId('show-fleet').addEventListener('click', () => {
+    inspectedShip = null;
+    syncPreview();
+    preview.element.focus({ preventScroll: true });
+  });
+  byId('preview-zoom-in').addEventListener('click', () => preview.zoomBy(1.18));
+  byId('preview-zoom-out').addEventListener('click', () => preview.zoomBy(1 / 1.18));
+  byId('preview-reset').addEventListener('click', () => Object.assign(preview.orbit,
+    defaultPreviewOrbit(previewMode === 'fleet' && inspectedShip !== null ? 'ship' : previewMode)));
 
   for (const setting of ['mission', 'configuration']) {
     for (const choice of document.querySelectorAll(`input[name="${setting}"]`)) {
@@ -1597,7 +1896,7 @@ function startGame(scene) {
 
   for (const [id, action] of [['launch', launch], ['retry', retry], ['pause-button', pause], ['resume', resume],
     ['pause-refit', endLaunch], ['end-ambush', endAmbush], ['skip-school', leaveSchool],
-    ['pause-skip-school', leaveSchool], ['debrief-skip-school', leaveSchool]]) {
+    ['pause-skip-school', leaveSchool], ['debrief-skip-school', leaveSchool], ['pause-garage', refit], ['debrief-garage', refit]]) {
     byId(id).addEventListener('click', action);
   }
 

@@ -27,7 +27,7 @@ function withWeaponModules(ship) {
     const main = battery === 'cannon';
     const close = battery === 'point-defense';
     const flak = battery === 'flak';
-    const deckCannon = main && ship.heavyCannons;
+    const deckCannon = main && ship.deckMountedCannons;
     for (const [index, center] of mounts.entries()) {
       ship.targets.push({
         id: batteryTargetId(battery, index), label: names[index], center,
@@ -45,7 +45,7 @@ export const SCOUT = withWeaponModules({
   id: 'scout', name: 'Scout', damageScale: .86, scale: .72, agile: true,
   sensorTargets: ['dorsal', 'belly', 'backup'],
   cannons: [[-117, 13, 132], [117, 13, 132]],
-  cannonLabels: ['Port cannon', 'Starboard cannon'],
+  cannonLabels: ['Port rapid cannon', 'Starboard rapid cannon'],
   pointDefense: [[-29, 36, -88], [30, -53, 44]],
   pointDefenseLabels: ['Dorsal point defense', 'Ventral point defense'],
   hull: [
@@ -98,9 +98,9 @@ export const SCOUT = withWeaponModules({
 
 export const FRIGATE = withWeaponModules({
   id: 'frigate', name: 'Frigate', damageScale: .72, closeRange: 1300, cannonMountHp: 3,
-  rapidPointDefense: true, pointDefenseSalvo: 3, scatterSalvo: 3,
+  pointDefenseSalvo: 3, scatterSalvo: 3,
   sensors: { projectileCorridor: 360 },
-  shield: { radius: 382, capacity: 70, rechargeRate: 8 },
+  shield: { axes: [260, 165, 390], offsetZ: -25, capacity: 70, rechargeRate: 8 },
   cannons: [],
   scatter: [
     [0, 39, -255], [-109, 33, -164], [109, 33, -164], [-135, 43, 98], [135, 43, 98],
@@ -120,8 +120,8 @@ export const FRIGATE = withWeaponModules({
     'Dorsal port fore flak', 'Dorsal starboard fore flak', 'Dorsal port waist flak', 'Dorsal starboard waist flak', 'Dorsal stern flak',
     'Ventral bow flak', 'Ventral port fore flak', 'Ventral starboard fore flak', 'Ventral port aft flak', 'Ventral starboard aft flak',
   ],
-  beams: [[123, 31, -116]],
-  beamLabels: ['Starboard Beam turret'],
+  beams: [[123, 31, -116], [-123, 31, -116]],
+  beamLabels: ['Starboard laser turret', 'Port laser turret'],
   pointDefense: [
     [-175, 30, -63], [175, 30, -63], [-145, -35, 105], [145, -35, 105],
     [-72, 42, -232], [38, -33, -295], [-100, 43, 201], [106, -35, 201],
@@ -161,9 +161,10 @@ export const FRIGATE = withWeaponModules({
 
 export const CARRIER = withWeaponModules({
   id: 'carrier', name: 'Carrier', damageScale: .56, maneuverability: .36, closeRange: 1650,
+  blueGuards: 18,
   sensors: { acquire: 8000, release: 9000, projectileRange: 3200, projectileCorridor: 575 },
-  rapidPointDefense: true, pointDefenseSalvo: 4, projectileDefenseRange: 720,
-  shield: { radius: 560, capacity: 85, rechargeRate: 9 },
+  pointDefenseSalvo: 4, projectileDefenseRange: 720,
+  shield: { axes: [425, 240, 660], offsetZ: 0, capacity: 85, rechargeRate: 9 },
   bayShutter: {
     targetId: 'upper-bay', center: [0, 59.5, 407], size: [224, 57, 20], closedTime: 7, openTime: 4,
   },
@@ -212,9 +213,9 @@ export const CRUISER = withWeaponModules({
   id: 'cruiser', name: 'Cruiser', damageScale: .42, blastDamageScale: .8, maneuverability: .32,
   rangedHullDamageScale: { cannon: .25, scatter: .12, flak: .12 },
   sensors: { acquire: 6500, release: 7200, projectileRange: 2800, projectileCorridor: 600 },
-  heavyCannons: true, cannonMountHp: 4, cannonSalvo: 6,
-  shield: { radius: 650, capacity: 135, rechargeRate: 12, tint: [.39, .51, 1] },
-  closeRange: 1750, rapidPointDefense: true, pointDefenseSalvo: 3,
+  deckMountedCannons: true, cannonMountHp: 4, cannonSalvo: 6,
+  shield: { axes: [310, 225, 655], offsetZ: -38, capacity: 135, rechargeRate: 12, tint: [.39, .51, 1] },
+  closeRange: 1750, pointDefenseSalvo: 3,
   cannons: [
     [-73, 65, -398], [73, 65, -398], [-98, 65, 335], [98, 65, 335],
     [-54, -109, -326], [54, -109, -326], [-98, -64, 375], [98, -64, 375],
@@ -222,10 +223,10 @@ export const CRUISER = withWeaponModules({
     [-132, 65, 142], [132, 65, 142], [-137, -75, 117], [137, -75, 117],
   ],
   cannonLabels: [
-    'Upper port bow cannon', 'Upper starboard bow cannon', 'Upper port stern cannon', 'Upper starboard stern cannon',
-    'Lower port bow cannon', 'Lower starboard bow cannon', 'Lower port stern cannon', 'Lower starboard stern cannon',
-    'Upper port waist cannon', 'Upper starboard waist cannon', 'Lower port waist cannon', 'Lower starboard waist cannon',
-    'Upper port aft-deck cannon', 'Upper starboard aft-deck cannon', 'Lower port aft-deck cannon', 'Lower starboard aft-deck cannon',
+    'Upper port bow rapid cannon', 'Upper starboard bow rapid cannon', 'Upper port stern rapid cannon', 'Upper starboard stern rapid cannon',
+    'Lower port bow rapid cannon', 'Lower starboard bow rapid cannon', 'Lower port stern rapid cannon', 'Lower starboard stern rapid cannon',
+    'Upper port waist rapid cannon', 'Upper starboard waist rapid cannon', 'Lower port waist rapid cannon', 'Lower starboard waist rapid cannon',
+    'Upper port aft-deck rapid cannon', 'Upper starboard aft-deck rapid cannon', 'Lower port aft-deck rapid cannon', 'Lower starboard aft-deck rapid cannon',
   ],
   flak: [
     [-139, 61, -274], [139, 61, -274], [-150, 61, 34], [150, 61, 34], [-116, 62, 220], [116, 62, 220],
@@ -236,8 +237,8 @@ export const CRUISER = withWeaponModules({
     'Upper port aft flak', 'Upper starboard aft flak', 'Lower port fore flak', 'Lower starboard fore flak',
     'Lower port waist flak', 'Lower starboard waist flak', 'Lower port aft flak', 'Lower starboard aft flak',
   ],
-  beams: [[-55, 65, 397], [55, -65, 397]],
-  beamLabels: ['Upper stern laser', 'Lower stern laser'],
+  beams: [[-55, 65, 397], [55, -65, 397], [55, 65, 397], [-55, -65, 397]],
+  beamLabels: ['Upper port stern laser', 'Lower starboard stern laser', 'Upper starboard stern laser', 'Lower port stern laser'],
   pointDefense: [
     [-77, 64, -364], [77, 64, -364], [-66, -107, -308], [66, -107, -308],
     [-152, 51, 386], [152, 51, 386], [-103, -63, 434], [103, -63, 434], [-178, 59, 72], [178, 59, 72],
@@ -300,7 +301,7 @@ const battleshipFlak = deckBattery([
   ['fore', 112, 82, -560], ['forward waist', 218, 85, -310],
   ['aft waist', 214, 85, -29], ['aft', 200, 85, 260],
 ], 'flak');
-const battleshipLasers = deckBattery([['stern', 143, 86, 482]], 'laser');
+const battleshipLasers = deckBattery([['stern', 143, 86, 482], ['bow', 112, 77, -615]], 'laser');
 const battleshipPointDefense = deckBattery([
   ['bow', 98, 74, -738], ['fore', 172, 83, -390],
   ['waist', 244, 85, 138], ['stern', 200, 86, 553],
@@ -310,13 +311,13 @@ export const BATTLESHIP = withWeaponModules({
   id: 'battleship', name: 'Battleship', damageScale: .35, blastDamageScale: .77,
   rangedHullDamageScale: { cannon: .17, scatter: .12, flak: .12 },
   sensors: { acquire: 7200, release: 8000, projectileRange: 3200, projectileCorridor: 750 },
-  heavyCannons: true, cannonMountHp: 5, cannonSalvo: 8,
-  shield: { radius: 925, capacity: 210, rechargeRate: 14, tint: [.34, .68, 1] },
-  closeRange: 1900, rapidPointDefense: true, pointDefenseSalvo: 4,
+  deckMountedCannons: true, heavyCannons: true, cannonMountHp: 5, cannonSalvo: 8,
+  shield: { axes: [395, 270, 935], offsetZ: -50, capacity: 210, rechargeRate: 14, tint: [.34, .68, 1] },
+  closeRange: 1900, pointDefenseSalvo: 4,
   flakRange: 3000, flakSalvo: 3, beamSalvo: 2,
   bowBeam: {
     targetId: 'bow-emitter', muzzle: [0, 0, -835], turnRate: 8 * Math.PI / 180,
-    facingDot: Math.cos(12 * Math.PI / 180), range: 6500, radius: 18, damage: 3,
+    facingDot: Math.cos(5 * Math.PI / 180), range: 6500, radius: 18, damage: 3,
     trackingTime: .8, lockTime: 1.6, firingTime: .8, cooldown: 10,
   },
   cannons: battleshipCannons.mounts, cannonLabels: battleshipCannons.labels,

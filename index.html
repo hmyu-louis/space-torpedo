@@ -32,6 +32,10 @@
               <span>Listening Post</span>
             </label>
             <label class="switch-choice">
+              <input class="visually-hidden" type="radio" name="mission" value="dogfight" />
+              <span>Dogfight</span>
+            </label>
+            <label class="switch-choice">
               <input class="visually-hidden" type="radio" name="mission" value="shield-break" />
               <span>Shield Break</span>
             </label>
@@ -93,28 +97,38 @@
       <section class="mission-intro" aria-labelledby="mission-title">
         <p id="mission-tag" class="eyebrow mission-tag">Training range</p>
         <h1 id="mission-title">Flight School</h1>
-        <p id="mission-objective" class="mission-objective">Practice flight and gunnery before taking on the Scout.</p>
+        <p id="mission-objective" class="mission-objective">Complete five flight and gunnery drills.</p>
+        <details class="mission-briefing">
+          <summary>Mission briefing</summary>
+          <p id="mission-briefing-copy">Practice flight and gunnery before taking on the Scout.</p>
+        </details>
         <p id="garage-ambush-progress" class="garage-ambush-progress" hidden></p>
       </section>
 
-      <section class="garage-visual" aria-label="3D previews">
-        <div class="preview-pair">
-          <figure class="garage-preview">
-            <div id="torpedo-preview" class="preview-surface" tabindex="0" role="group" aria-label="Rotate your torpedo" aria-describedby="preview-controls"></div>
-            <figcaption class="preview-caption">
-              <span class="eyebrow" id="garage-craft-label">Your torpedo</span>
-              <strong id="garage-torpedo-name">Cannon</strong>
-            </figcaption>
-          </figure>
-          <figure class="garage-preview">
-            <div id="ship-preview" class="preview-surface" tabindex="0" role="group" aria-label="Rotate the target ship" aria-describedby="preview-controls"></div>
-            <figcaption class="preview-caption">
-              <span class="eyebrow">Target hull</span>
-              <strong id="garage-target-name">Scout</strong>
-            </figcaption>
-          </figure>
+      <section class="garage-visual" aria-label="3D preview">
+        <div class="preview-toolbar">
+          <div class="preview-tabs" role="tablist" aria-label="Preview subject">
+            <button id="preview-fleet-tab" type="button" role="tab" aria-selected="true" aria-controls="garage-preview-panel">Fleet</button>
+            <button id="preview-craft-tab" type="button" role="tab" aria-selected="false" aria-controls="garage-preview-panel" tabindex="-1">Your Craft</button>
+          </div>
+          <div class="preview-actions" aria-label="Preview zoom">
+            <button id="preview-zoom-out" type="button" aria-label="Zoom out">−</button>
+            <button id="preview-zoom-in" type="button" aria-label="Zoom in">+</button>
+            <button id="preview-reset" type="button" aria-label="Reset preview view">Reset view</button>
+          </div>
         </div>
-        <p id="preview-controls" class="preview-controls">Drag either model to rotate it. Arrow keys work when a preview is focused.</p>
+        <div id="garage-preview-panel" class="garage-preview" role="tabpanel" aria-labelledby="preview-fleet-tab">
+          <div id="garage-preview" class="preview-surface" tabindex="0" role="group" aria-label="Rotate the fleet" aria-describedby="preview-controls"></div>
+          <div class="preview-caption">
+            <div class="preview-heading" aria-live="polite">
+              <strong id="preview-title">Formation</strong>
+              <p id="preview-summary"></p>
+            </div>
+            <button id="show-fleet" type="button" class="button button-quiet" hidden>Show Fleet</button>
+          </div>
+          <ul id="fleet-roster" class="fleet-roster" aria-label="Ships in this mission"></ul>
+        </div>
+        <p id="preview-controls" class="preview-controls">Drag or use arrow keys to rotate. Scroll or use + and − to zoom.</p>
       </section>
 
       <form class="garage-console" aria-label="Craft loadout">
@@ -125,109 +139,99 @@
               <input class="part-radio" type="radio" name="configuration" value="armor-piercing" />
               <span class="part-card">
                 <span class="part-name">Armor-Piercing</span>
-                <span class="part-purpose">Fragile · 3 s of 2× boost</span>
-                <span class="part-detail">132 kg · 60 s burn</span>
-                <span class="part-detail">175 u/s² · 110°/s turn</span>
+                <span class="part-purpose">Fast hull strike</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="latch" />
               <span class="part-card">
                 <span class="part-name">Latch</span>
-                <span class="part-purpose">Low damage · Pushes the ship off course</span>
-                <span class="part-detail">Nose-first hit · Up to 30 s attached burn</span>
-                <span class="part-detail">132 kg · 3 s of 2× boost</span>
+                <span class="part-purpose">Push ships off course</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="smoke" />
               <span class="part-card">
                 <span class="part-name">Smoke</span>
-                <span class="part-purpose">Sensor cover · Shield drain</span>
-                <span class="part-detail">900 u manual · 450 u on hit · 30 s</span>
-                <span class="part-detail">150 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Block sensors and drain shields</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="nuclear" />
               <span class="part-card">
                 <span class="part-name">High-Explosive</span>
-                <span class="part-purpose">410 u blast · Heavy</span>
-                <span class="part-detail">172 kg · 30 s burn</span>
-                <span class="part-detail">105 u/s² · 70°/s turn</span>
+                <span class="part-purpose">Wide blast</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="emi" />
               <span class="part-card">
                 <span class="part-name">EMI</span>
-                <span class="part-purpose">30 s shield or system shutdown</span>
-                <span class="part-detail">320 u pulse · 150 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Disable shields or systems</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="mine" />
               <span class="part-card">
                 <span class="part-name">Mine</span>
-                <span class="part-purpose">8 proximity mines · 90 s</span>
-                <span class="part-detail">280 u blast each · 3 s to arm</span>
-                <span class="part-detail">150 kg · 45 s burn · 95°/s turn</span>
+                <span class="part-purpose">Lay a proximity minefield</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="beam" />
               <span class="part-card">
                 <span class="part-name">Beam</span>
-                <span class="part-purpose">Continuous beam · 2,400 u</span>
-                <span class="part-detail">0.75 kg/s firing</span>
-                <span class="part-detail">136 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Continuous fire</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="cannon" checked />
               <span class="part-card">
                 <span class="part-name">Cannon</span>
-                <span class="part-purpose">Heavy rounds · 6,000 u nominal</span>
-                <span class="part-detail">0.55 kg/shot for recoil RCS</span>
-                <span class="part-detail">136 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Long-range rounds</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="scatter" />
               <span class="part-card">
                 <span class="part-name">Scatter</span>
-                <span class="part-purpose">Five-round spread · 6,000 u nominal</span>
-                <span class="part-detail">0.95 kg/burst for recoil RCS</span>
-                <span class="part-detail">136 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Five-pellet spread</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="flak" />
               <span class="part-card">
                 <span class="part-name">Flak</span>
-                <span class="part-purpose">Proximity shells · 3,600 u nominal</span>
-                <span class="part-detail">75 u burst · 0.85 kg/shot</span>
-                <span class="part-detail">136 kg · 45 s burn</span>
-                <span class="part-detail">145 u/s² · 95°/s turn</span>
+                <span class="part-purpose">Anti-interceptor shells</span>
+              </span>
+            </label>
+            <label class="part-choice">
+              <input class="part-radio" type="radio" name="configuration" value="interceptor" />
+              <span class="part-card">
+                <span class="part-name">Green Interceptor</span>
+                <span class="part-purpose">Agile beam fighter</span>
               </span>
             </label>
             <label class="part-choice">
               <input class="part-radio" type="radio" name="configuration" value="battleship" />
               <span class="part-card">
                 <span class="part-name">Battleship</span>
-                <span class="part-purpose">Bridge command · Shielded hull</span>
-                <span class="part-detail">Bow beam · 6,500 u</span>
-                <span class="part-detail">20 heavy cannons · 6,000 u</span>
+                <span class="part-purpose">Shielded gun platform</span>
               </span>
             </label>
           </div>
-          <p class="part-family-note">The built-in booster and RCS draw from the same fuel tank.</p>
         </fieldset>
+
+        <section class="loadout-summary" aria-label="Selected craft">
+          <div aria-live="polite">
+            <strong id="garage-torpedo-name">Cannon</strong>
+            <p id="craft-fuel-note">7 hull HP · 6,000 u range · 45 s boost reserve</p>
+          </div>
+          <details id="loadout-details" class="loadout-details">
+            <summary>Details</summary>
+            <dl id="loadout-specs"></dl>
+          </details>
+        </section>
 
         <button id="launch" class="button button-primary launch-button" type="button">
           <span id="launch-label">Start Flight School</span>
@@ -373,6 +377,7 @@
         <div class="overlay-actions">
           <button id="resume" class="button button-primary" type="button">Resume flight</button>
           <button id="pause-refit" class="button button-quiet" type="button">End this launch</button>
+          <button id="pause-garage" class="button button-quiet" type="button" hidden>Garage</button>
           <button id="pause-skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         </div>
       </div>
@@ -392,6 +397,7 @@
         <p id="result-formation" class="result-copy" hidden></p>
         <div class="overlay-actions">
           <button id="retry" class="button button-primary" type="button">Choose next torpedo</button>
+          <button id="debrief-garage" class="button button-quiet" type="button" hidden>Garage</button>
           <button id="debrief-skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         </div>
       </div>

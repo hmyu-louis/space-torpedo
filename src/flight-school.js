@@ -11,8 +11,9 @@ export const TRAINING_HULK = {
   ],
 };
 
+export const PRACTICE_DRONE_HITS = 2;
 export const TRAINING_DRONE = {
-  ...unarmed, id: 'training-drone', name: 'Practice drone', damageScale: 50 / 24,
+  ...unarmed, id: 'training-drone', name: 'Practice drone', damageScale: 1,
   hull: [
     { id: 'spine', center: [0, 0, 0], size: [48, 54, 62] },
     { id: 'prow', center: [0, 15, -35], size: [33, 20, 23] },

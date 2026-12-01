@@ -1,9 +1,10 @@
 import { Euler, Quaternion, Vector3 } from 'three';
-import { addRound, createShield, openShieldForFire } from './combat.js';
+import { RAPID_POINT_DEFENSE, addRound, advanceLaserDefense, coolMount, createDefense, createShield, mountReady, openShieldForFire } from './combat.js';
 import { traceDebris } from './debris.js';
 import { smokeObscures } from './smoke.js';
 import { interceptTime } from './guidance.js';
-import { traceMovingSphere } from './interceptor.js';
+import { LASER_PRE_AIM } from './laser.js';
+import { traceShield } from './shield-shape.js';
 import { BATTLESHIP, batteryTargetId, isActiveWarship, moduleOnline } from './ships.js';
 
 const CANNON = { id: 'cannon', label: 'Heavy cannons', range: 6000, speed: 920, cooldown: 3.5,
@@ -44,9 +45,10 @@ export function createPlayerBattleship(state) {
     sight: { yaw: 0, pitch: 0, lower: false, distance: CANNON.range },
     targetDurability: Object.fromEntries(BATTLESHIP.targets.map(({ id, hp }) => [id, hp])),
     moduleSuppression: {},
-    defense: { phase: 'idle', mounts: [], aims: BATTLESHIP.cannons.map(() => new Vector3()), trackingMount: -1 },
+    defense: { phase: 'idle', mounts: [], aims: BATTLESHIP.cannons.map(() => new Vector3()), trackingMount: -1, ready: 0 },
+    beamDefense: createDefense(0), mountReadyAt: {},
     bowDefense: { phase: 'idle', timer: 0, beam: null, hits: new Set() },
-    scanIn: 0, flakCooldown: 0, pointDefenseCooldown: 0,
+    scanIn: 0, pointDefenseScanAt: 0,
   };
 }
 
@@ -79,7 +81,7 @@ function leadShot(state, offset, point, velocity, profile, traceHull) {
     const { scout, ship, shield, bayShutter } = enemy;
     relativeAim.copy(end).addScaledVector(scout.velocity, -time);
     if (traceHull(muzzle, relativeAim, 0, scout.position, scout.orientation, ship, bayShutter?.closed) !== null) return null;
-    if (shield?.active && traceMovingSphere(muzzle, relativeAim, scout.position, scout.position, shield.radius) !== null) return null;
+    if (shield?.active && traceShield(muzzle, relativeAim, shield, scout.position, scout.orientation) !== null) return null;
   }
   return time;
 }
@@ -89,6 +91,8 @@ function aimCannons(state, fire, traceHull, traceWeapon) {
   const { defense, sight } = capital;
   defense.mounts.length = 0;
   defense.phase = 'idle';
+  defense.ready = 0;
+  weapon.cooldown = 0;
   battleshipSight(state.position, state.orientation, sight, sightOrigin, sightDirection);
   targetPoint.copy(sightOrigin).addScaledVector(sightDirection, CANNON.range);
   const contact = traceWeapon(state, sightOrigin, targetPoint, false, 0);
@@ -106,20 +110,30 @@ function aimCannons(state, fire, traceHull, traceWeapon) {
     mountCandidates.push({ index, distance: muzzle.distanceToSquared(targetPoint) });
   }
   mountCandidates.sort((a, b) => a.distance - b.distance);
-  for (const candidate of mountCandidates.slice(0, BATTLESHIP.cannonSalvo)) {
-    defense.mounts.push(candidate.index);
+  for (const { index } of mountCandidates) {
+    const id = batteryTargetId('cannon', index);
+    if (!mountReady(capital, id, state.time)) continue;
+    if (defense.mounts.length === BATTLESHIP.cannonSalvo) break;
+    defense.mounts.push(index);
     if (!fire) continue;
-    muzzle.fromArray(BATTLESHIP.cannons[candidate.index]).applyQuaternion(state.orientation).add(state.position);
+    muzzle.fromArray(BATTLESHIP.cannons[index]).applyQuaternion(state.orientation).add(state.position);
     shot.subVectors(targetPoint, muzzle).setLength(CANNON.speed).add(state.velocity);
     const round = addRound(state.rounds, 'gunner', muzzle, shot, CANNON.range / CANNON.speed);
     round.playerProfile = CANNON;
     round.heavy = true;
+    coolMount(capital, id, state.time, CANNON.cooldown);
   }
-  if (!defense.mounts.length) return;
-  defense.phase = 'tracking';
-  if (fire) {
+  if (defense.mounts.length) defense.phase = 'tracking';
+  let soonest = Infinity;
+  for (const { index } of mountCandidates) {
+    const remaining = (capital.mountReadyAt[batteryTargetId('cannon', index)] ?? 0) - state.time;
+    if (remaining <= EPSILON) defense.ready++;
+    else soonest = Math.min(soonest, remaining);
+  }
+  defense.ready = Math.min(defense.ready, BATTLESHIP.cannonSalvo);
+  if (!defense.ready && Number.isFinite(soonest)) weapon.cooldown = soonest;
+  if (fire && defense.mounts.length) {
     weapon.shots++;
-    weapon.cooldown = CANNON.cooldown;
     openShieldForFire(capital.shield);
   }
 }
@@ -139,7 +153,7 @@ function advanceBow(state, fire, dt, traceWeapon, applyHit) {
     bow.phase = 'charging';
     bow.timer = profile.trackingTime + profile.lockTime;
     bow.hits.clear();
-    bow.beam = { from: new Vector3(), to: new Vector3(), hit: false, warning: true };
+    bow.beam = { from: new Vector3(), to: new Vector3(), direction: new Vector3(), hit: false, warning: true };
   } else if (bow.phase === 'charging' && bow.timer <= EPSILON) {
     bow.phase = 'firing';
     bow.timer = profile.firingTime;
@@ -150,15 +164,23 @@ function advanceBow(state, fire, dt, traceWeapon, applyHit) {
     bow.beam = null;
   }
   if (!bow.beam) return;
-  const { from, to, warning } = bow.beam;
+  const { from, to, direction, warning } = bow.beam;
+  if (!bow.beam.locked) {
+    direction.copy(FORWARD).applyQuaternion(state.orientation);
+    bow.beam.locked = !warning || bow.timer <= LASER_PRE_AIM + EPSILON;
+  }
   from.fromArray(profile.muzzle).applyQuaternion(state.orientation).add(state.position);
-  to.copy(FORWARD).applyQuaternion(state.orientation).multiplyScalar(profile.range).add(from);
+  to.copy(from).addScaledVector(direction, profile.range);
   const contact = traceWeapon(state, from, to, false, profile.radius, 1, 0, profile.radius);
-  bow.beam.hit = Boolean(contact);
+  bow.beam.hit = Boolean(contact && !warning);
   if (contact) to.lerp(from, 1 - contact.fraction);
   if (warning) return;
   openShieldForFire(shield, Math.min(bow.timer, 2 * dt));
-  if (!contact || contact.piece) return;
+  if (!contact) return;
+  if (contact.piece) {
+    applyHit(state, contact, to, 1, null, BOW_BEAM);
+    return;
+  }
   const target = contact.warship ?? contact.interceptor;
   if (bow.hits.has(target)) return;
   bow.hits.add(target);
@@ -167,9 +189,7 @@ function advanceBow(state, fire, dt, traceWeapon, applyHit) {
 
 function defendBattleship(state, dt, traceHull) {
   const { capital, interceptors, rounds, position } = state;
-  capital.flakCooldown = Math.max(0, capital.flakCooldown - dt);
-  capital.pointDefenseCooldown = Math.max(0, capital.pointDefenseCooldown - dt);
-  if (capital.flakCooldown <= EPSILON && interceptors.length) {
+  if (interceptors.length) {
     let nearest = null;
     let rangeSquared = FLAK.range ** 2;
     for (const interceptor of interceptors) {
@@ -181,39 +201,41 @@ function defendBattleship(state, dt, traceHull) {
     if (nearest) {
       const velocity = new Vector3().subVectors(nearest.position, nearest.previousPosition).divideScalar(dt);
       for (const [index, offset] of BATTLESHIP.flak.entries()) {
-        if (!moduleOnline(capital, batteryTargetId('flak', index))) continue;
+        const id = batteryTargetId('flak', index);
+        if (!mountReady(capital, id, state.time)) continue;
         const time = leadShot(state, offset, nearest.position, velocity, FLAK, traceHull);
         if (time === null) continue;
         const round = addRound(rounds, 'gunner', muzzle, shot, time);
         round.flak = true;
         round.playerProfile = FLAK;
-        capital.flakCooldown = 1.4;
+        coolMount(capital, id, state.time, 1.4);
         openShieldForFire(capital.shield);
         break;
       }
     }
   }
-  if (capital.pointDefenseCooldown > EPSILON) return;
+  if (state.time < capital.pointDefenseScanAt) return;
   for (const [index, round] of rounds.entries()) {
     if (!round.warship || round.owner === 'intercept' || round.position.distanceToSquared(position) > 1150 ** 2) continue;
     if (targetOffset.subVectors(position, round.position).dot(round.velocity) <= 0) continue;
     end.copy(round.position).addScaledVector(round.velocity, Math.min(.75, round.lifetime));
     if (traceHull(round.position, end, round.burstRadius ?? 0, position, state.orientation, BATTLESHIP) === null) continue;
     for (const [mountIndex, offset] of BATTLESHIP.pointDefense.entries()) {
-      if (!moduleOnline(capital, batteryTargetId('point-defense', mountIndex))) continue;
+      const id = batteryTargetId('point-defense', mountIndex);
+      if (!mountReady(capital, id, state.time)) continue;
       muzzle.fromArray(offset).applyQuaternion(state.orientation).add(position);
       const distance = muzzle.distanceTo(round.position);
       if (distance > 720 || distance < EPSILON || traceHull(muzzle, round.position, 0, position, state.orientation, BATTLESHIP) !== null ||
         traceDebris(state.debris, muzzle, round.position) || smokeObscures(state.smoke, muzzle, round.position)) continue;
-      shot.subVectors(round.position, muzzle).setLength(3600);
+      shot.subVectors(round.position, muzzle).setLength(RAPID_POINT_DEFENSE.speed);
       rounds.splice(index, 1);
-      addRound(rounds, 'intercept', muzzle, shot, distance / 3600);
-      capital.pointDefenseCooldown = .85;
+      addRound(rounds, 'intercept', muzzle, shot, distance / RAPID_POINT_DEFENSE.speed);
+      coolMount(capital, id, state.time, .85);
       openShieldForFire(capital.shield, .1);
       return;
     }
   }
-  capital.pointDefenseCooldown = .12;
+  capital.pointDefenseScanAt = state.time + .12;
 }
 
 export function advancePlayerBattleshipWeapons(state, input, dt, traceHull, traceWeapon, applyHit) {
@@ -223,9 +245,12 @@ export function advancePlayerBattleshipWeapons(state, input, dt, traceHull, trac
   weapon.hitFlash = Math.max(0, weapon.hitFlash - dt);
   capital.scanIn -= dt;
   if (input.secondary || capital.scanIn <= 0) {
-    aimCannons(state, input.secondary && weapon.cooldown <= EPSILON, traceHull, traceWeapon);
+    aimCannons(state, input.secondary, traceHull, traceWeapon);
     capital.scanIn = .1;
   }
   advanceBow(state, input.bow, dt, traceWeapon, applyHit);
-  if (!state.result) defendBattleship(state, dt, traceHull);
+  if (!state.result) {
+    advanceLaserDefense(state, capital, traceHull);
+    defendBattleship(state, dt, traceHull);
+  }
 }

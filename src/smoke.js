@@ -1,4 +1,5 @@
 import { Vector3 } from 'three';
+import { shieldDistance, shieldReach } from './shield-shape.js';
 
 export const SMOKE_RADIUS = 900;
 export const SMOKE_DURATION = 30;
@@ -59,10 +60,11 @@ export function smokeDensityAt(clouds, position) {
   return density;
 }
 
-export function smokeShieldDrain(clouds, center, shieldRadius) {
+export function smokeShieldDrain(clouds, position, orientation, shield) {
   let drain = 0;
   for (const cloud of clouds) {
-    const gap = Math.abs(center.distanceTo(cloud.position) - shieldRadius);
+    if (position.distanceToSquared(cloud.position) > (shieldReach(shield) + cloud.radius) ** 2) continue;
+    const gap = Math.abs(shieldDistance(cloud.position, shield, position, orientation));
     const density = Math.max(0, 1 - gap / cloud.radius);
     drain = Math.max(drain, MAX_SHIELD_DRAIN * density * smokeFade(cloud));
   }

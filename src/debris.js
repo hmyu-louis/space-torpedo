@@ -202,8 +202,10 @@ export function deflectGentleContact({ position, velocity, orientation, angularV
     bumpSlip.addScaledVector(bumpNormal, -bumpSlip.dot(bumpNormal)).multiplyScalar(-.25).clampLength(0, push * .35);
     bumpImpulse.copy(bumpNormal).multiplyScalar(push).add(bumpSlip);
     velocity.add(bumpImpulse);
-    bumpPoint.crossVectors(bumpNormal, bumpSlip).multiplyScalar(-2.5 / padding).clampLength(0, .55);
-    angularVelocity.add(bumpPoint.applyQuaternion(bumpInverse.copy(orientation).invert())).clampLength(0, MAX_IMPACT_SPIN);
+    if (angularVelocity) {
+      bumpPoint.crossVectors(bumpNormal, bumpSlip).multiplyScalar(-2.5 / padding).clampLength(0, .55);
+      angularVelocity.add(bumpPoint.applyQuaternion(bumpInverse.copy(orientation).invert())).clampLength(0, MAX_IMPACT_SPIN);
+    }
     const transfer = Math.min(.25, 12 * (padding / piece.radius) ** 2);
     turnDebris(piece, bumpLever, bumpImpulse.negate(), transfer);
   }

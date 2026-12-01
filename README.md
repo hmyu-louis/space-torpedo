@@ -2,7 +2,11 @@
 
 **[Play in your browser](https://purple-beach-0981f6900.3.azurestaticapps.net/)** · Desktop · Single-player
 
-Pilot a six-degree-of-freedom torpedo or command a Battleship. Ambush warships among drifting wrecks and sink them before they escape. Damage carries over between launches, so you can return with a different loadout.
+Pilot a six-degree-of-freedom torpedo or Green Interceptor, or command a Battleship. Ambush warships among drifting wrecks and sink them before they escape. Damage carries over between launches, so you can return with a different loadout.
+
+**Dogfight** pits your Green Interceptor against a single Red Interceptor in the drifting wreck field. Use debris for cover while your beam cools.
+
+[Ship specifications](docs/ship-specs.md) · [Weapon specifications](docs/weapon-specs.md)
 
 ![A torpedo fires a green beam at a Frigate in chase view](docs/screenshots/torpedo-chase.jpg)
 
@@ -15,7 +19,7 @@ Pilot a six-degree-of-freedom torpedo or command a Battleship. Ambush warships a
 | W/S · A/D · Q/E | Pitch · yaw · roll |
 | Arrow keys | Thrust sideways or vertically |
 | Shift · R · B | Boost · reverse thrust · brake |
-| Space | Fire or trigger the equipped torpedo loadout, or fire the Battleship bow beam |
+| Space | Fire or trigger the equipped torpedo loadout, fire the interceptor pulse, or fire the Battleship bow beam |
 | Mouse · F · Tab | Aim Battleship guns · fire a heavy volley · switch bridges |
 | C · Z · Y · Esc | Switch camera · zoom · cycle fleet targets · pause |
 

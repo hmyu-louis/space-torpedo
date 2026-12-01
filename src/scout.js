@@ -75,6 +75,8 @@ export function createScout(forwardSpeed, ship) {
     evadeOrigin: new Vector3(),
     patrolCenter: new Vector3(),
     crossingExit: new Vector3(),
+    crossingHeading: FORWARD.clone(),
+    bowFacingDot: ship.bowBeam?.facingDot ?? 1,
     evadeOffset: new Vector3(),
     evadeEntryVelocity: new Vector3(),
     evadeAttitude: new Vector3(),
@@ -95,18 +97,6 @@ function planEvasion(scout, position, velocity, incomingRound, threatRadius, ext
   relativePosition.subVectors(position, scout.position);
   if (externalMotion) relativePosition.sub(externalMotion.offset);
   const distanceSq = relativePosition.lengthSq();
-  if (scout.recognizesGunner) {
-    const side = scout.dodges % 2 ? -1 : 1;
-    closest.set(side * 0.8, scout.dodges % 3 === 1 ? -.7 : .55, 0);
-    scout.evadeOrigin.set(scout.position.x, scout.position.y, 0);
-    scout.evadeOffset.copy(closest).setLength(126).add(scout.evadeOrigin)
-      .sub(scout.patrolCenter).clampLength(0, 300).add(scout.patrolCenter).sub(scout.evadeOrigin);
-    const direction = closest.copy(scout.evadeOffset).normalize();
-    const bank = scout.agile ? 1.16 : 1;
-    scout.evadeAttitude.set(direction.y * .39 * bank, -direction.x * .49 * bank, -direction.x * .83 * bank);
-    startEvasion(scout);
-    return;
-  }
   const dogfight = scout.agile && velocity.lengthSq() > 80 ** 2 && distanceSq < 1050 ** 2;
   evadeFlyby(scout, position, velocity, dogfight, threatRadius, externalMotion);
 }
@@ -283,9 +273,9 @@ function advanceEvasion(scout, dt) {
   if (time >= HOLD_START + cooldown) scout.phase = 'cruise';
 }
 
-function advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion) {
+function advanceCrossing(scout, aimPosition, dt, bowTurnRate, externalMotion) {
   // Keep making forward progress and use the transverse jets to return to the exit lane.
-  const { crossingExit, position, velocity } = scout;
+  const { crossingExit, crossingHeading, position, velocity } = scout;
   const externalOffset = externalMotion?.offset;
   laneCorrection.set(crossingExit.x - position.x - (externalOffset?.x ?? 0),
     crossingExit.y - position.y - (externalOffset?.y ?? 0), 0)
@@ -297,13 +287,21 @@ function advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion)
   position.x += (scout.previousVelocity.x + velocity.x) * dt * .5;
   position.y += (scout.previousVelocity.y + velocity.y) * dt * .5;
 
-  const turnRate = bowTurnRate ?? .5 * scout.maneuverability;
+  crossingHeading.copy(velocity).normalize();
+  const courseTurnRate = .5 * scout.maneuverability;
+  const turnRate = bowTurnRate ?? courseTurnRate;
   if (turnRate > 0) {
-    if (bowTurnRate === null) bowTarget.copy(velocity).normalize();
+    if (bowTurnRate === null) bowTarget.copy(crossingHeading);
     else {
-      bowTarget.subVectors(playerPosition, position);
+      bowTarget.subVectors(aimPosition, position);
       if (externalOffset) bowTarget.sub(externalOffset);
       bowTarget.normalize();
+      const alignment = bowTarget.dot(crossingHeading);
+      if (alignment < scout.bowFacingDot) {
+        bowTarget.addScaledVector(crossingHeading, -alignment);
+        if (bowTarget.lengthSq() < 1e-8 || alignment <= 0) bowTarget.copy(crossingHeading);
+        else bowTarget.setLength(Math.sqrt(1 - scout.bowFacingDot ** 2)).addScaledVector(crossingHeading, scout.bowFacingDot);
+      }
     }
     bowHeading.copy(FORWARD).applyQuaternion(scout.orientation);
     bowOrientation.setFromUnitVectors(bowHeading, bowTarget).multiply(scout.orientation);
@@ -315,7 +313,7 @@ function advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion)
 }
 
 export function advanceScout(scout, playerPosition, playerVelocity, dt, incomingRound, bowTurnRate = null, threatRadius = THREAT_RADIUS,
-    externalMotion) {
+    externalMotion, bowAim = playerPosition) {
   if (dt <= 0) return;
   scout.previousPosition.copy(scout.position);
   scout.previousVelocity.copy(scout.velocity);
@@ -326,7 +324,7 @@ export function advanceScout(scout, playerPosition, playerVelocity, dt, incoming
   if (bowTurnRate === null && scout.phase === 'cruise') {
     planEvasion(scout, playerPosition, playerVelocity, incomingRound, threatRadius, externalMotion);
   }
-  if (scout.phase === 'cruise') advanceCrossing(scout, playerPosition, dt, bowTurnRate, externalMotion);
+  if (scout.phase === 'cruise') advanceCrossing(scout, bowAim, dt, bowTurnRate, externalMotion);
   else advanceEvasion(scout, dt);
   scout.position.z += (scout.previousVelocity.z + scout.velocity.z) * dt * 0.5;
 }

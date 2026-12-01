@@ -1,40 +1,41 @@
 import { Quaternion, Vector3 } from 'three';
 import { traceDebris } from './debris.js';
+import { LASER_PRE_AIM } from './laser.js';
 import { isActiveWarship } from './ships.js';
 import { smokeObscures } from './smoke.js';
 
 const LAUNCH_SPEED = 240;
 const LAUNCH_TIME = .8;
-const CHASE_SPEED = 135;
-const CRUISE_INTERCEPT_SPEED = 460;
+export const INTERCEPTOR_STATS = Object.freeze({
+  radius: 10, integrity: 2, chaseSpeed: 135, maxSpeed: 460, turnRate: Math.PI * 1.3,
+  beamRange: 2000, beamRadius: .8, beamMuzzle: 9, beamDamage: 1, shieldDamage: 8,
+  pulseTime: .24, cooldown: 2.6,
+  defensePulseTime: .16, defenseCooldown: 1.35,
+});
+const { chaseSpeed: CHASE_SPEED, maxSpeed: CRUISE_INTERCEPT_SPEED, turnRate: TURN_RATE,
+  pulseTime: BEAM_FIRE_TIME, cooldown: BEAM_COOLDOWN,
+  defensePulseTime: POINT_DEFENSE_PULSE, defenseCooldown: POINT_DEFENSE_COOLDOWN } = INTERCEPTOR_STATS;
 const GUARD_PATROL_SPEED = 108;
 const GUARD_ENGAGE_RANGE = 1450;
 const GUARD_LEASH = 1800;
-const POINT_DEFENSE_PULSE = .16;
-const POINT_DEFENSE_COOLDOWN = 1.35;
-export const SCREEN_RADIUS = 4000;
-const SCREEN_SIZE = 16;
+export const GUARD_STATION_RADIUS = 1000;
+export const SCREEN_RADIUS = 3000;
+const MEMBERS_PER_SQUADRON = 3;
 const SCREEN_DEPTH = 1200;
 const SCREEN_INNER_EDGE = SCREEN_RADIUS - SCREEN_DEPTH;
 const SCREEN_OUTER_EDGE = SCREEN_RADIUS + SCREEN_DEPTH;
-const SCREEN_ENGAGE_RANGE = 2400;
-const SCREEN_LEASH = 2900;
-const SCREEN_ENGAGEMENT_LIMIT = 2;
+const SCREEN_TRACK_RANGE = 4200;
+const SCREEN_HANDOFF_MARGIN = 200 * Math.SQRT2;
 const CONTACT_MEMORY = 6;
 const BREAK_OFF_RANGE = 135;
 const FIRING_DISTANCE = 1550;
-export const INTERCEPTOR_BEAM_RANGE = 2000;
-const BEAM_WARNING_TIME = .8;
-const BEAM_FIRE_TIME = .24;
-const BEAM_COOLDOWN = 3.2;
-const TURN_RATE = Math.PI * 1.3;
+export const INTERCEPTOR_BEAM_RANGE = INTERCEPTOR_STATS.beamRange;
 const EPSILON = 1e-8;
 
 const desiredDirection = new Vector3();
 const candidatePosition = new Vector3();
 const clearanceDirection = new Vector3();
 const relativeTargetPosition = new Vector3();
-const relativeTargetVelocity = new Vector3();
 const directionChange = new Quaternion();
 const turn = new Quaternion();
 const movementStart = new Vector3();
@@ -43,11 +44,16 @@ const lastKnownRelative = new Vector3();
 const patrolCenter = new Vector3();
 const patrolPoint = new Vector3();
 const homeOffset = new Vector3();
-const screenCandidates = [];
-const guardRoute = [
-  [760, 220, 310], [280, 290, 730], [-620, 250, 540],
-  [-760, 220, -310], [-280, 290, -730], [620, 250, -540],
+const sectorOffset = new Vector3();
+const screenSectors = [
+  { name: 'Bow', axis: 'z', sign: -1 },
+  { name: 'Stern', axis: 'z', sign: 1 },
+  { name: 'Port', axis: 'x', sign: -1 },
+  { name: 'Starboard', axis: 'x', sign: 1 },
+  { name: 'Dorsal', axis: 'y', sign: 1 },
+  { name: 'Ventral', axis: 'y', sign: -1 },
 ];
+const OTHER_AXES = { x: ['y', 'z'], y: ['x', 'z'], z: ['x', 'y'] };
 const bypassPoints = [
   new Vector3(-720, 0, 0),
   new Vector3(720, 0, 0),
@@ -55,13 +61,28 @@ const bypassPoints = [
   new Vector3(0, 720, 0),
 ];
 const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-const screenStations = Array.from({ length: SCREEN_SIZE }, (_, slot) => {
-  // A golden-angle spiral distributes the stations across the full sphere.
-  const y = 1 - 2 * (slot + .5) / SCREEN_SIZE;
-  const ringRadius = Math.sqrt(1 - y * y);
-  const angle = slot * goldenAngle;
-  return new Vector3(ringRadius * Math.cos(angle), y, ringRadius * Math.sin(angle)).multiplyScalar(SCREEN_RADIUS);
-});
+const screenStations = screenSectors.flatMap(({ axis, sign }) => Array.from({ length: MEMBERS_PER_SQUADRON }, (_, member) => {
+  const angle = member * Math.PI * 2 / MEMBERS_PER_SQUADRON;
+  const [horizontal, vertical] = OTHER_AXES[axis];
+  const station = new Vector3();
+  station[axis] = sign * SCREEN_RADIUS;
+  station[horizontal] = Math.cos(angle) * 205;
+  station[vertical] = Math.sin(angle) * 205;
+  return station.setLength(SCREEN_RADIUS);
+}));
+
+function screenSectorIndex(slot) {
+  return Math.floor(slot / MEMBERS_PER_SQUADRON);
+}
+
+function localPatrol(station, span) {
+  const tangent = new Vector3(-station.z, 0, station.x);
+  if (tangent.lengthSq() < EPSILON) tangent.set(1, 0, 0);
+  tangent.setLength(span);
+  const high = new Vector3().crossVectors(station, tangent).setLength(span * .7);
+  return [tangent, high, tangent.clone().negate(), high.clone().negate()]
+    .map((offset) => offset.add(station).setLength(station.length()).sub(station));
+}
 
 function createInterceptor(id, position, direction, waypoints) {
   return {
@@ -76,8 +97,8 @@ function createInterceptor(id, position, direction, waypoints) {
     contact: null,
     lastContact: new Vector3(),
     contactRemaining: 0,
-    radius: 10,
-    integrity: 2,
+    radius: INTERCEPTOR_STATS.radius,
+    integrity: INTERCEPTOR_STATS.integrity,
     waypoints,
     nextWaypoint: 0,
     phase: 'patrol',
@@ -89,18 +110,32 @@ function createInterceptor(id, position, direction, waypoints) {
   };
 }
 
+export const DUEL_OPPONENT_NAME = 'Red Interceptor';
+const DUEL_TRACK_INTERVAL = .18;
+
+export function createDuelOpponent(position, targetPosition) {
+  const direction = targetPosition.clone().sub(position).normalize();
+  return {
+    ...createInterceptor('duel-red', position, direction, []),
+    duel: true,
+    phase: 'chase',
+    velocity: new Vector3(),
+    trackedPosition: targetPosition.clone(),
+    trackIn: 0,
+    strafeSide: Math.random() < .5 ? -1 : 1,
+  };
+}
+
 function createScreenInterceptor(home, slot, id) {
   const station = screenStations[slot];
-  const tangent = new Vector3(-station.z, 0, station.x).setLength(260);
-  const high = new Vector3().crossVectors(station, tangent).setLength(180);
-  const waypoints = [tangent, high, tangent.clone().negate(), high.clone().negate()]
-    .map((offset) => offset.clone().add(station).setLength(SCREEN_RADIUS).sub(station));
-  const position = home.scout.position.clone().add(station).add(waypoints[0]);
-  const direction = waypoints[1].clone().sub(waypoints[0]).normalize();
+  const waypoints = localPatrol(station, 135);
+  const position = home.scout.position.clone().add(station);
+  const direction = waypoints[0].clone().normalize();
   const interceptor = createInterceptor(id, position, direction, waypoints);
   interceptor.screenShip = home;
   interceptor.screenSlot = slot;
-  interceptor.nextWaypoint = 1;
+  interceptor.screenSector = screenSectorIndex(slot);
+  interceptor.screenCenter = new Vector3();
   return interceptor;
 }
 
@@ -128,27 +163,34 @@ export function launchInterceptor(home, index, slot) {
 }
 
 export function createInterceptorWing(warships) {
+  const interceptors = [];
+  for (const home of warships) {
+    const count = home.ship.blueGuards ?? 0;
+    for (let slot = 0; slot < count; slot++) {
+      const y = 1 - 2 * (slot + .5) / count;
+      const ringRadius = Math.sqrt(1 - y * y);
+      const angle = slot * goldenAngle;
+      const station = new Vector3(ringRadius * Math.cos(angle), y, ringRadius * Math.sin(angle)).multiplyScalar(GUARD_STATION_RADIUS);
+      const patrol = localPatrol(station, 150);
+      const direction = patrol[0].clone().normalize();
+      const waypoints = patrol.map((offset) => offset.add(station));
+      const position = home.scout.position.clone().add(station);
+      const guard = createInterceptor(`B${interceptors.length + 1}`, position, direction, waypoints);
+      guard.guardShip = home;
+      interceptors.push(guard);
+    }
+  }
   const carrier = warships.find((warship) => warship.squadron);
-  if (!carrier) return [];
-  const frigates = warships.filter(({ ship }) => ship.id === 'frigate');
-  const guards = Array.from({ length: 8 }, (_, index) => {
-    const home = (index >= 4 ? frigates[Math.floor((index - 4) * frigates.length / 4)] : null) ?? carrier;
-    const altitude = index % 2 ? -1 : 1;
-    const waypoints = guardRoute.map(([x, y, z]) => new Vector3(x, altitude * y, z));
-    const start = (Math.floor(index / 2) + (altitude < 0 ? 3 : 0)) % waypoints.length;
-    const next = (start + 1) % waypoints.length;
-    const position = waypoints[start].clone().add(home.scout.position);
-    const direction = waypoints[next].clone().sub(waypoints[start]).normalize();
-    const guard = createInterceptor(`B${index + 1}`, position, direction, waypoints);
-    guard.guardShip = home;
-    guard.nextWaypoint = next;
-    return guard;
-  });
-  return [...guards, ...screenStations.map((_, slot) => createScreenInterceptor(carrier, slot, `R${slot + 1}`))];
+  if (carrier) {
+    for (const [slot] of screenStations.entries()) interceptors.push(createScreenInterceptor(carrier, slot, `R${slot + 1}`));
+  }
+  return interceptors;
 }
 
 export function interceptorName(interceptor) {
-  return `${interceptor.guardShip ? 'Guard' : 'Red screen'} ${interceptor.id}`;
+  if (interceptor.duel) return DUEL_OPPONENT_NAME;
+  const group = interceptor.guardShip ? 'Guard' : `Red ${screenSectors[interceptor.screenSector].name}`;
+  return `${group} ${interceptor.id}`;
 }
 
 function setPhase(interceptor, phase, duration = 0) {
@@ -158,9 +200,13 @@ function setPhase(interceptor, phase, duration = 0) {
 
 export function resetInterceptorBeam(interceptor) {
   if (!interceptor.beam) return;
-  const pointDefense = interceptor.beam.pointDefense;
+  const { pointDefense, warning } = interceptor.beam;
+  const pending = interceptor.defenseAim;
+  if (pending?.defended && pending.target.scatterVolley) pending.target.scatterVolley.interceptionsLeft++;
+  if (pending && pending.target.laserAimUntil === pending.readyAt + 2 * EPSILON) delete pending.target.laserAimUntil;
+  interceptor.defenseAim = null;
   interceptor.beam = null;
-  interceptor.beamCooldown = pointDefense ? POINT_DEFENSE_COOLDOWN : BEAM_COOLDOWN;
+  if (!warning) interceptor.beamCooldown = pointDefense ? POINT_DEFENSE_COOLDOWN : BEAM_COOLDOWN;
   setPhase(interceptor, pointDefense ? 'patrol' : 'chase');
 }
 
@@ -170,21 +216,21 @@ export function suppressInterceptorBeam(interceptor, duration) {
 }
 
 export function interceptorCanIntercept(interceptor) {
-  const { guardShip, screenShip, screenSlot, position, beam, beamCooldown, beamSuppression, phase } = interceptor;
+  const { guardShip, screenShip, screenSector, position, beam, beamCooldown, beamSuppression, phase } = interceptor;
   const home = guardShip ?? screenShip;
-  if (!home || !isActiveWarship(home) || beamSuppression > EPSILON || beamCooldown > EPSILON || (beam && !beam.warning)) return false;
+  if (!home || !isActiveWarship(home) || beamSuppression > EPSILON || beamCooldown > EPSILON || beam) return false;
   if (guardShip) return position.distanceToSquared(home.scout.position) < GUARD_LEASH ** 2;
   return phase !== 'launch' && phase !== 'deploy' && phase !== 'return' &&
-    positionInScreen(position, home, screenSlot);
+    positionInScreen(position, home, screenSector);
 }
 
 export function fireInterceptorDefenseBeam(interceptor, origin, target, mineDefense = false) {
   const direction = target.clone().sub(origin);
-  const muzzleOffset = Math.min(9, direction.length() * .5);
+  const muzzleOffset = Math.min(INTERCEPTOR_STATS.beamMuzzle, direction.length() * .5);
   direction.normalize();
   interceptor.beam = {
     direction, from: origin.clone().addScaledVector(direction, muzzleOffset), to: target.clone(),
-    warning: false, hit: true, damageDealt: true, pointDefense: true, mineDefense,
+    hit: true, damageDealt: true, pointDefense: true, mineDefense,
   };
   setPhase(interceptor, 'beam-intercept', POINT_DEFENSE_PULSE);
 }
@@ -209,6 +255,7 @@ function turnTowards(interceptor, direction, dt) {
 
 function move(interceptor, speed, dt, traceMovement) {
   candidatePosition.copy(interceptor.position).addScaledVector(interceptor.direction, speed * dt);
+  confineScreenMovement(interceptor, candidatePosition);
   const targetGap = candidatePosition.distanceToSquared(relativeTargetPosition);
   if (targetGap < 60 ** 2 && targetGap < interceptor.position.distanceToSquared(relativeTargetPosition)) return false;
   if (traceMovement(interceptor.position, candidatePosition, interceptor.radius) === null) {
@@ -219,6 +266,7 @@ function move(interceptor, speed, dt, traceMovement) {
     // A rotating wing can sweep into a holding drone.
     clearanceDirection.copy(interceptor.position).normalize();
     candidatePosition.copy(interceptor.position).addScaledVector(clearanceDirection, CRUISE_INTERCEPT_SPEED * dt);
+    confineScreenMovement(interceptor, candidatePosition);
     if (traceMovement(interceptor.position, candidatePosition, interceptor.radius) === null) {
       interceptor.position.copy(candidatePosition);
     }
@@ -241,14 +289,19 @@ function patrol(interceptor, speed, dt, traceMovement, center, traceSight) {
   }
 }
 
-function lockBeam(interceptor, position, velocity) {
-  const direction = desiredDirection.subVectors(position, interceptor.position).addScaledVector(velocity, BEAM_WARNING_TIME).normalize();
-  if (direction.dot(interceptor.direction) < .55) return false;
+function fireBeam(interceptor, direction) {
   interceptor.beam = {
-    direction: direction.clone(), from: new Vector3(), to: new Vector3(), warning: true, hit: false, damageDealt: false,
+    direction: direction.clone(), from: new Vector3(), to: new Vector3(), hit: false, damageDealt: false, warning: true,
   };
-  setPhase(interceptor, 'beam-charge', BEAM_WARNING_TIME);
-  return true;
+  setPhase(interceptor, 'beam-aim', LASER_PRE_AIM);
+}
+
+function advanceOffensiveBeam(interceptor) {
+  if (interceptor.phaseRemaining > EPSILON) return;
+  if (interceptor.beam.warning) {
+    interceptor.beam.warning = false;
+    setPhase(interceptor, 'beam-fire', BEAM_FIRE_TIME);
+  } else resetInterceptorBeam(interceptor);
 }
 
 function bypassHull(interceptor, target, traceSight) {
@@ -267,37 +320,72 @@ function bypassHull(interceptor, target, traceSight) {
   return waypoint;
 }
 
-function positionInScreen(position, home, slot) {
+function sectorProjection(offset, index) {
+  const { axis, sign } = screenSectors[index];
+  return offset[axis] * sign;
+}
+
+function inScreenBand(offset) {
+  const radiusSquared = offset.lengthSq();
+  return radiusSquared >= SCREEN_INNER_EDGE ** 2 && radiusSquared <= SCREEN_OUTER_EDGE ** 2;
+}
+
+function inSector(offset, sector) {
+  return sectorProjection(offset, sector) + EPSILON >= Math.max(Math.abs(offset.x), Math.abs(offset.y), Math.abs(offset.z));
+}
+
+function positionInScreen(position, home, sector) {
   homeOffset.subVectors(position, home.scout.position);
-  const radiusSquared = homeOffset.lengthSq();
-  return radiusSquared >= SCREEN_INNER_EDGE ** 2 && radiusSquared <= SCREEN_OUTER_EDGE ** 2 &&
-    homeOffset.distanceToSquared(screenStations[slot]) <= SCREEN_LEASH ** 2;
+  return inScreenBand(homeOffset) && inSector(homeOffset, sector);
 }
 
-function selectScreenInterceptors(interceptors, position) {
-  screenCandidates.length = 0;
-  for (const interceptor of interceptors) {
-    const { screenShip, screenSlot, phase } = interceptor;
-    if (!screenShip || !isActiveWarship(screenShip) || phase === 'launch' || phase === 'deploy' || phase === 'return') continue;
-    if (!positionInScreen(position, screenShip, screenSlot) || !positionInScreen(interceptor.position, screenShip, screenSlot)) continue;
-    const distance = interceptor.position.distanceTo(position);
-    const following = interceptor.contact || interceptor.beam?.warning;
-    if (distance > (following ? SCREEN_LEASH : SCREEN_ENGAGE_RANGE)) continue;
-    interceptor.screenPriority = distance - (following ? 250 : 0);
-    screenCandidates.push(interceptor);
+function confineScreenMovement(interceptor, point) {
+  const { screenShip, screenSector, screenCenter, phase } = interceptor;
+  if (!screenShip || phase === 'launch' || phase === 'deploy') return;
+  sectorOffset.copy(point).sub(screenCenter);
+  if (inScreenBand(sectorOffset) && inSector(sectorOffset, screenSector)) return;
+  const { axis, sign } = screenSectors[screenSector];
+  const along = Math.max(20, sectorProjection(sectorOffset, screenSector));
+  sectorOffset[axis] = along * sign;
+  for (const side of OTHER_AXES[axis]) {
+    const limit = along - 8;
+    sectorOffset[side] = Math.max(-limit, Math.min(limit, sectorOffset[side]));
   }
-  screenCandidates.sort((a, b) => a.screenPriority - b.screenPriority);
-  screenCandidates.length = Math.min(screenCandidates.length, SCREEN_ENGAGEMENT_LIMIT);
+  point.copy(sectorOffset.clampLength(SCREEN_INNER_EDGE + 8, SCREEN_OUTER_EDGE - 8)).add(screenCenter);
 }
 
-function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, scout, dt, traceSight, traceMovement, center, engage,
-  playerTrackable, smokeBlocksSight) {
+function updateScreenEngagement(flight, home, dt, playerTrackable) {
+  const engagement = flight.redScreen ??= { home, sector: -1, lastContact: new Vector3(), contactRemaining: 0 };
+  if (engagement.home !== home) {
+    engagement.home = home;
+    engagement.sector = -1;
+    engagement.contactRemaining = 0;
+  }
+  engagement.contactRemaining = Math.max(0, engagement.contactRemaining - dt);
+  homeOffset.subVectors(flight.position, home.scout.position);
+  if (!playerTrackable || !inScreenBand(homeOffset)) {
+    engagement.sector = -1;
+    return engagement;
+  }
+  let best = 0;
+  for (let sector = 1; sector < screenSectors.length; sector++) {
+    if (sectorProjection(homeOffset, sector) > sectorProjection(homeOffset, best)) best = sector;
+  }
+  if (engagement.sector === -1 ||
+    sectorProjection(homeOffset, best) - sectorProjection(homeOffset, engagement.sector) > SCREEN_HANDOFF_MARGIN) {
+    engagement.sector = best;
+  }
+  return engagement;
+}
+
+function stepRelativeInterceptor(interceptor, targetPosition, scout, dt, traceSight, traceMovement, center, engage,
+  playerTrackable, smokeBlocksSight, screenEngagement) {
   interceptor.phaseRemaining = Math.max(0, interceptor.phaseRemaining - dt);
   interceptor.contactRemaining = Math.max(0, interceptor.contactRemaining - dt);
   interceptor.beamCooldown = Math.max(0, interceptor.beamCooldown - dt);
 
   const defensiveBeam = interceptor.beam?.pointDefense;
-  if (defensiveBeam && interceptor.phaseRemaining <= EPSILON) resetInterceptorBeam(interceptor);
+  if (defensiveBeam && !interceptor.beam.warning && interceptor.phaseRemaining <= EPSILON) resetInterceptorBeam(interceptor);
   else if (!playerTrackable && interceptor.beam && !defensiveBeam) resetInterceptorBeam(interceptor);
 
   if (interceptor.phase === 'launch') {
@@ -354,20 +442,16 @@ function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, sc
     }
   }
 
-  if (interceptor.beam?.warning && smokeBlocksSight(interceptor.position, targetPosition)) resetInterceptorBeam(interceptor);
   if (interceptor.beam) {
     const { beam } = interceptor;
     turnTowards(interceptor, beam.direction, dt);
     const clear = move(interceptor, 0, dt, traceMovement);
-    if (!clear || (interceptor.phaseRemaining <= EPSILON && !beam.warning)) resetInterceptorBeam(interceptor);
-    else if (interceptor.phaseRemaining <= EPSILON) {
-      beam.warning = false;
-      setPhase(interceptor, 'beam-fire', BEAM_FIRE_TIME);
-    }
+    if (!clear) resetInterceptorBeam(interceptor);
+    else if (!beam.pointDefense) advanceOffensiveBeam(interceptor);
     return;
   }
 
-  const clearPath = playerTrackable && (screen ? distance <= SCREEN_LEASH : inBeamRange) &&
+  const clearPath = playerTrackable && (screen ? engage && distance <= SCREEN_TRACK_RANGE : inBeamRange) &&
     !smokeBlocksSight(interceptor.position, targetPosition) && traceSight(interceptor.position, targetPosition, interceptor.radius) === null;
   interceptor.contact = clearPath ? 'own' : null;
   let destination = targetPosition;
@@ -375,9 +459,14 @@ function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, sc
   if (interceptor.contact) {
     interceptor.lastContact.copy(targetPosition).add(scout.position);
     interceptor.contactRemaining = CONTACT_MEMORY;
-  } else if (interceptor.contactRemaining > EPSILON) {
-    lastKnownRelative.copy(interceptor.lastContact).sub(scout.position);
-    if (interceptor.position.distanceToSquared(lastKnownRelative) > 24 ** 2) {
+    if (screenEngagement) {
+      screenEngagement.lastContact.copy(interceptor.lastContact);
+      screenEngagement.contactRemaining = CONTACT_MEMORY;
+    }
+  } else {
+    const memory = screenEngagement?.contactRemaining > interceptor.contactRemaining ? screenEngagement : interceptor;
+    if (memory.contactRemaining > EPSILON) lastKnownRelative.copy(memory.lastContact).sub(scout.position);
+    if (memory.contactRemaining > EPSILON && interceptor.position.distanceToSquared(lastKnownRelative) > 24 ** 2) {
       interceptor.contact = 'search';
       destination = lastKnownRelative;
       visible = traceSight(interceptor.position, destination, interceptor.radius) === null;
@@ -403,10 +492,86 @@ function stepRelativeInterceptor(interceptor, targetPosition, targetVelocity, sc
   if (!waypoint) return;
   face(interceptor, waypoint, dt);
   if (clearPath && inBeamRange && interceptor.beamSuppression <= EPSILON &&
-    interceptor.beamCooldown <= EPSILON && lockBeam(interceptor, targetPosition, targetVelocity)) return;
+    interceptor.beamCooldown <= EPSILON && desiredDirection.dot(interceptor.direction) >= .55) {
+    fireBeam(interceptor, desiredDirection);
+    return;
+  }
   if (!canPursue || (clearPath && distance <= FIRING_DISTANCE)) return;
   const approach = clearPath ? Math.min(1, (distance - FIRING_DISTANCE) / 1000) : 0;
   move(interceptor, CHASE_SPEED + (CRUISE_INTERCEPT_SPEED - CHASE_SPEED) * approach, dt, traceMovement);
+}
+
+const duelUp = new Vector3(.15, 1, .26).normalize();
+const duelHeading = new Vector3();
+const duelSide = new Vector3();
+const duelDrift = new Vector3();
+const duelPath = new Vector3();
+
+export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadius, dt) {
+  const { position, previousPosition, direction, previousDirection, velocity } = opponent;
+  const { beamRange, beamRadius, beamMuzzle, maxSpeed } = INTERCEPTOR_STATS;
+  opponent.beamCooldown = Math.max(0, opponent.beamCooldown - dt);
+  if (opponent.beam) {
+    opponent.phaseRemaining -= dt;
+    advanceOffensiveBeam(opponent);
+  }
+
+  previousPosition.copy(position);
+  previousDirection.copy(direction);
+  const covered = traceDebris(debris, position, playerPosition, beamRadius, dt);
+  opponent.contact = covered ? 'search' : 'own';
+  // Keep the last visible position while a wreck blocks tracking.
+  opponent.trackIn -= dt;
+  if (covered) opponent.trackIn = 0;
+  else if (opponent.trackIn <= EPSILON) {
+    opponent.trackedPosition.copy(playerPosition);
+    opponent.trackIn += DUEL_TRACK_INTERVAL;
+  }
+  duelHeading.subVectors(opponent.trackedPosition, position);
+  const distance = duelHeading.length();
+  if (distance > EPSILON) duelHeading.divideScalar(distance);
+  else duelHeading.copy(direction);
+  duelSide.crossVectors(duelHeading, duelUp).normalize();
+  const speed = velocity.length();
+  const travel = speed > 60 ? duelDrift.copy(velocity).divideScalar(speed) : duelHeading;
+  duelPath.copy(position).addScaledVector(travel, 200 + speed * 1.7);
+  const hazard = traceDebris(debris, position, duelPath, opponent.radius + 30, dt);
+  const obstruction = hazard ?? (covered && traceDebris(debris, position, opponent.trackedPosition, opponent.radius + 30, dt));
+  desiredDirection.copy(duelHeading);
+  if (obstruction) {
+    const { piece } = obstruction;
+    const side = duelPath.subVectors(position, piece.position).dot(duelSide);
+    const passSide = Math.abs(side) > 8 ? Math.sign(side) : opponent.strafeSide;
+    desiredDirection.copy(piece.position).addScaledVector(duelSide, passSide * (piece.radius + 140)).sub(position).normalize();
+  }
+  if (!opponent.beam) turnTowards(opponent, desiredDirection, dt);
+  opponent.rcsTurn.subVectors(direction, previousDirection).multiplyScalar(1 / (TURN_RATE * dt));
+
+  const forwardSpeed = obstruction ? (hazard && hazard.fraction < .25 ? 0 : 200)
+    : Math.max(-CHASE_SPEED, Math.min(maxSpeed, (distance - (covered ? 100 : 1050)) * .65));
+  const forwardChange = forwardSpeed - velocity.dot(direction);
+  const axialAcceleration = forwardChange < 0 ? 80 : maxSpeed / 2;
+  velocity.addScaledVector(direction, Math.max(-axialAcceleration * dt, Math.min(axialAcceleration * dt, forwardChange)));
+  const strafeSpeed = obstruction ? 0 : opponent.beamCooldown > 0 ? 160 : 90;
+  duelDrift.copy(direction).multiplyScalar(velocity.dot(direction)).addScaledVector(duelSide, strafeSpeed * opponent.strafeSide)
+    .sub(velocity).clampLength(0, 38 * dt);
+  velocity.add(duelDrift).clampLength(0, maxSpeed);
+  opponent.rcsTurn.addScaledVector(duelDrift, .7 / (38 * dt)).clampLength(0, 1);
+  opponent.rcsBrake = forwardChange < 0 ? Math.min(1, -forwardChange / 80) : 0;
+  opponent.driveSpeed = forwardChange > 0 ? velocity.length() : 0;
+  position.addScaledVector(velocity, dt).clampLength(0, arenaRadius);
+  if (position.lengthSq() >= arenaRadius ** 2 - EPSILON && velocity.dot(position) > 0) {
+    velocity.projectOnPlane(duelHeading.copy(position).normalize());
+  }
+
+  if (covered || opponent.beam || opponent.beamCooldown > EPSILON) return;
+  duelHeading.subVectors(opponent.trackedPosition, position);
+  const forward = duelHeading.dot(direction);
+  const offAxis = duelHeading.lengthSq() - forward ** 2;
+  if (forward > beamMuzzle && forward <= beamRange + beamMuzzle && offAxis <= (opponent.radius + beamRadius) ** 2) {
+    fireBeam(opponent, direction);
+    opponent.strafeSide *= -1;
+  }
 }
 
 const worldFrom = new Vector3();
@@ -414,14 +579,25 @@ const worldTo = new Vector3();
 const escortFrom = new Vector3();
 const escortTo = new Vector3();
 
+function nearestActiveWarship(warships, position) {
+  let nearest = Infinity;
+  let home;
+  for (const warship of warships) {
+    if (!isActiveWarship(warship)) continue;
+    const distance = position.distanceToSquared(warship.scout.position);
+    if (distance >= nearest) continue;
+    nearest = distance;
+    home = warship;
+  }
+  return home;
+}
+
 export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
   const { scout, ship, interceptors, bayShutter, debris, warships } = flight;
   if (!interceptors.length) return;
   const carrierAlive = isActiveWarship(warships[0]);
   const frameStart = carrierAlive ? scout.previousPosition : scout.position;
   relativeTargetPosition.subVectors(flight.position, scout.position);
-  relativeTargetVelocity.copy(flight.velocity);
-  if (carrierAlive) relativeTargetVelocity.sub(scout.velocity);
   const traceCover = (from, to, padding, duration, hull) => {
     worldFrom.copy(from).add(duration ? frameStart : scout.position);
     worldTo.copy(to).add(scout.position);
@@ -447,41 +623,43 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
       ? traceHullMotion(from, to, padding, scout.previousOrientation, scout.orientation, ship, bayShutter?.closed) : null);
   const smokeBlocksSight = (from, to) => flight.smoke.length > 0 && smokeObscures(flight.smoke,
     worldFrom.copy(from).add(scout.position), worldTo.copy(to).add(scout.position));
+  const previousScreenHome = interceptors.find(({ screenShip }) => screenShip)?.screenShip;
+  const screenHome = previousScreenHome && (isActiveWarship(previousScreenHome) ? previousScreenHome
+    : nearestActiveWarship(warships, previousScreenHome.scout.position));
   for (const interceptor of interceptors) {
     const home = interceptor.guardShip ?? interceptor.screenShip;
     if (!home || isActiveWarship(home)) continue;
-    let nearest = Infinity;
-    for (const warship of warships) {
-      if (!isActiveWarship(warship)) continue;
-      const distance = interceptor.position.distanceToSquared(warship.scout.position);
-      if (distance >= nearest) continue;
-      nearest = distance;
-      if (interceptor.guardShip) interceptor.guardShip = warship;
-      else interceptor.screenShip = warship;
-    }
+    const nextHome = interceptor.screenShip ? screenHome : nearestActiveWarship(warships, interceptor.position);
+    if (!nextHome) continue;
+    if (interceptor.screenShip) interceptor.screenShip = nextHome;
+    else interceptor.guardShip = nextHome;
     interceptor.contact = null;
     interceptor.contactRemaining = 0;
     interceptor.departure = null;
     resetInterceptorBeam(interceptor);
-    setPhase(interceptor, 'patrol');
+    setPhase(interceptor, interceptor.screenShip ? 'deploy' : 'patrol');
   }
   const playerTrackable = flight.torpedoSignature !== 'silent' ||
     warships.some((warship) => isActiveWarship(warship) && warship.scout.detectedPlayer);
-  if (playerTrackable) selectScreenInterceptors(interceptors, flight.position);
-  else screenCandidates.length = 0;
+  const engagement = screenHome ? updateScreenEngagement(flight, screenHome, dt, playerTrackable) : null;
+  if (!engagement && flight.redScreen) flight.redScreen.sector = -1;
   for (const interceptor of interceptors) {
     const { guardShip, screenShip, screenSlot } = interceptor;
     const home = guardShip ?? screenShip;
     if (!home || !isActiveWarship(home)) continue;
     patrolCenter.subVectors(home.scout.position, scout.position);
-    if (screenShip) patrolCenter.add(screenStations[screenSlot]);
+    if (screenShip) {
+      interceptor.screenCenter.copy(patrolCenter);
+      patrolCenter.add(screenStations[screenSlot]);
+    }
+    const engage = !screenShip || (screenShip === screenHome && interceptor.screenSector === engagement.sector);
     // Patrols follow the warship's translation while its hull rotates within that frame.
     interceptor.previousPosition.copy(interceptor.position);
     interceptor.previousDirection.copy(interceptor.direction);
     interceptor.position.sub(frameStart);
     movementStart.copy(interceptor.position);
-    stepRelativeInterceptor(interceptor, relativeTargetPosition, relativeTargetVelocity, scout, dt, traceSight, traceMovement,
-      patrolCenter, !screenShip || screenCandidates.includes(interceptor), playerTrackable, smokeBlocksSight);
+    stepRelativeInterceptor(interceptor, relativeTargetPosition, scout, dt, traceSight, traceMovement,
+      patrolCenter, engage, playerTrackable, smokeBlocksSight, screenShip && engage ? engagement : null);
     if (dt > 0) {
       const speed = interceptor.position.distanceTo(movementStart) / dt;
       const braking = (interceptor.driveSpeed - speed) / (dt * 175);
