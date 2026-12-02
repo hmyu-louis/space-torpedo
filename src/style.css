@@ -27,6 +27,7 @@ body:has(.modal-screen:not([hidden])) { overflow: hidden; }
 
 [data-craft]:not([data-craft='torpedo']) .torpedo-only,
 [data-craft]:not([data-craft='gunner'], [data-craft='interceptor']) .gunner-only,
+[data-craft]:not([data-craft='interceptor']) .interceptor-only,
 [data-craft]:not([data-craft='battleship']) .battleship-only { display: none; }
 
 .visually-hidden {
@@ -209,6 +210,7 @@ button:focus-visible, select:focus-visible, summary:focus-visible, input:focus-v
 }
 
 .setting-input { display: grid; gap: 6px; }
+.dogfight-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
 .setting-input select {
   width: 100%;
@@ -623,6 +625,12 @@ kbd {
 .flight-buttons { display: flex; align-items: flex-start; gap: 7px; }
 .flight-buttons button { pointer-events: auto; }
 .flight-buttons kbd { min-height: 18px; }
+#collision-assist-toggle { pointer-events: auto; min-height: 30px; padding: 4px 7px; gap: 6px; font: 650 .7rem/1.2 var(--mono); }
+#collision-assist-toggle kbd { min-height: 17px; }
+#collision-assist-toggle[data-state='on'] strong { color: var(--nose-green); }
+#collision-assist-toggle[data-state='off'] strong { color: var(--muted); }
+#collision-assist-toggle[data-state='avoiding'] strong { color: var(--accent); }
+#dogfight-follow { pointer-events: auto; min-height: 30px; margin-top: 5px; color: var(--nose-green); }
 
 .flight-radar {
   width: 187px;
@@ -650,6 +658,7 @@ kbd {
 .radar-legend span + span::before { border-radius: 50%; background: var(--danger); transform: none; }
 .radar-legend #radar-mine-name::before { border-radius: 1px; background: #d9ef83; }
 #radar-guard-name::before { background: #629eff; }
+.radar-legend #radar-ally-name::before { background: #75ffa9; }
 
 .flight-lower {
   position: absolute;
@@ -851,6 +860,7 @@ kbd {
 .marker-threat[data-phase='beam-aim'] { color: #ffba92; }
 .marker-threat[data-phase='beam-fire'] { filter: drop-shadow(0 0 4px #e34c44); }
 .marker-threat[data-squadron='guard'] { color: #80b1ff; }
+.marker-threat[data-squadron='ally'] { color: #75ffa9; }
 .marker-threat[data-squadron='guard'][data-phase='beam-fire'] { color: #b4d6ff; filter: drop-shadow(0 0 4px #387af1); }
 .marker-threat[data-squadron='guard'].is-suppressed { color: #9caec8; }
 
@@ -1039,6 +1049,7 @@ kbd {
   .flight-buttons { gap: 4px; }
   .flight-buttons button { min-height: 34px; padding-inline: 6px; }
   .flight-buttons kbd { display: none; }
+  #collision-assist-toggle kbd { display: none; }
   .flight-radar { width: 124px; }
   .flight-weapon { max-width: 124px; }
   .flight-telemetry { gap: 12px; padding: 7px 10px; }

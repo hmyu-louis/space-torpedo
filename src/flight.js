@@ -4,12 +4,14 @@ import { BATTLESHIP_PROFILE, advancePlayerBattleshipWeapons, createPlayerBattles
 import { nearestBoxFace, segmentBoxFraction } from './collision.js';
 import { addShipDebris, advanceDebris, advanceDebrisOrientation, bounceDebris, createDebrisField, createSchoolDebris,
   deflectGentleContact, hitDebris, randomAmbientDrift, randomAmbientTumble, traceDebris } from './debris.js';
+import { advanceDogfight, createDogfight, dogfightIsWatching, dogfightSize, traceDogfightBeam } from './dogfight.js';
+import { createLiveDogfightPolicy, liveDogfightInputs, observeLiveDogfightStep } from './dogfight-policy.js';
 import { FLIGHT_SCHOOL, PRACTICE_DRONE_HITS, PRACTICE_DRONE_VELOCITY, SCHOOL_TARGETS, TRAINING_DRONE, TRAINING_HULK,
   advancePracticeTarget, createSchoolDrill } from './flight-school.js';
 import { SCATTER_PATTERN, absorbShieldHit, addRound, advanceDefense, advanceInterceptorBeam, advanceShield, bowBeamTurnRate, createDefense, createShield, disableShield,
   holdFireForEmi, openShieldForFire, playerRoundDamage, resetDefense, suppressShield } from './combat.js';
-import { GUARD_STATION_RADIUS, INTERCEPTOR_BEAM_RANGE, INTERCEPTOR_STATS, SCREEN_RADIUS, advanceDuelOpponent, advanceInterceptors,
-  createDuelOpponent, createInterceptorWing, fireInterceptorDefenseBeam, interceptorCanIntercept,
+import { GUARD_STATION_RADIUS, INTERCEPTOR_BEAM_RANGE, INTERCEPTOR_STATS, MAX_ENGAGED_RED_SQUADRONS, SCREEN_GUARD_RADIUS, SCREEN_RADIUS, advanceInterceptors,
+  commitInterceptorOffense, createInterceptorWing, fireInterceptorDefenseBeam, interceptorCanIntercept,
   interceptorName, launchInterceptor, resetInterceptorBeam, suppressInterceptorBeam, traceInterceptors, traceMovingSphere,
   vacantScreenSlot } from './interceptor.js';
 import { attachLatch, commitLatchMotion, projectLatchMotion, removeLatchMotion } from './latch.js';
@@ -123,8 +125,8 @@ export function getTorpedoConfiguration(id) {
 export const DOGFIGHT = {
   id: 'dogfight',
   title: 'Dogfight',
-  tag: 'One-on-one interceptor duel',
-  briefing: 'Both fighters start at rest, 2,400 u apart in the wreck zone. Use debris for cover while your beam cools.',
+  tag: 'Interceptor team battle',
+  briefing: 'Both teams start with varied heading and drift in the wreck zone. Use debris for cover while beams recharge.',
   startingRange: 2400,
   boundaryRadius: WRECK_ZONE_RADIUS,
 };
@@ -160,7 +162,7 @@ export const MISSIONS = {
     boundaryRadius: SCOUT.boundaryRadius,
     parTime: 36,
     medalTarget: 'upper-bay',
-    briefing: `Six red squadrons guard the ${SCREEN_RADIUS.toLocaleString('en-US')} u screen. The Carrier has ${CARRIER.blueGuards} blue guards at ${GUARD_STATION_RADIUS.toLocaleString('en-US')} u and launches replacements for vacant red slots.`,
+    briefing: `Six Red squadrons hold ${SCREEN_GUARD_RADIUS.toLocaleString('en-US')} u guard spheres centered ${SCREEN_RADIUS.toLocaleString('en-US')} u from the Carrier. Up to ${MAX_ENGAGED_RED_SQUADRONS} squadrons engage at once. The Carrier launches Red replacements, and its ${CARRIER.blueGuards} Blue guards intercept rounds and mines.`,
   },
   'iron-broadside': {
     id: 'iron-broadside',
@@ -269,6 +271,8 @@ const uncappedInterceptorVelocity = new Vector3();
 const WRECK_CENTER = new Vector3();
 const RCS_FUEL_PER_LEVEL = 0.2;
 const BRAKE_STOP_SPEED = 1e-5;
+const INTERCEPTOR_AVOIDANCE_MARGIN = 18;
+const INTERCEPTOR_AVOIDANCE_SCAN_INTERVAL = .1;
 const BEAM_ORIGIN = 7.2;
 const RECOIL_FLASH = .14;
 const EPSILON = 1e-8;
@@ -492,11 +496,19 @@ export function createSchoolFlight(drillIndex = 0) {
   return createFlight('cannon', FLIGHT_SCHOOL.id, null, drillIndex);
 }
 
-export function createFlight(configurationId, missionId = 'listening-post', previous = null, drillIndex = 0) {
+function createInterceptorAssist() {
+  return {
+    enabled: true, nextScanAt: 0, boostRequested: false, obstacle: null, label: '',
+    approach: new Vector3(), side: new Vector3(), acceleration: new Vector3(),
+  };
+}
+
+export function createFlight(configurationId, missionId = 'listening-post', previous = null, drillIndex = 0, dogfightOptions) {
   const mission = Object.hasOwn(MISSIONS, missionId) ? MISSIONS[missionId] : MISSIONS['listening-post'];
   const school = mission === FLIGHT_SCHOOL ? createSchoolDrill(drillIndex) : null;
   const duel = mission === DOGFIGHT;
   if (duel) previous = null;
+  const random = (duel && dogfightOptions?.random) || Math.random;
   const profile = getTorpedoConfiguration(school ? 'cannon' : duel ? 'interceptor' : configurationId);
   const gunner = Boolean(profile.weapon);
   const playerShip = profile.ship;
@@ -529,14 +541,9 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     : ambushPosition(anchor.scout.position, warships, previous?.debris ?? [], wing, velocity,
     mission.boundaryRadius, playerShip ? shieldReach(playerShip.shield) : collisionRadius, profile.deploymentDistance);
   if (!position) return null;
-  const duelOpponent = duel ? createDuelOpponent(position.clone().setZ(-position.z), position) : null;
-  const interceptors = duelOpponent ? [duelOpponent] : wing;
+  const interceptors = wing;
   const clearance = playerShip ? 1250 : mission.formation ? 1150 : 420;
-  const debris = previous?.debris ?? (school ? createSchoolDebris() : createDebrisField(position, Math.random, clearance).filter((piece) => {
-    if (duelOpponent) {
-      return piece.position.distanceToSquared(duelOpponent.position) >= (piece.radius + clearance) ** 2 &&
-        !traceDebris([piece], position, duelOpponent.position, INTERCEPTOR_STATS.radius + 20);
-    }
+  const debris = previous?.debris ?? (school ? createSchoolDebris() : createDebrisField(position, random, clearance).filter((piece) => {
     if (warships.some(({ scout: pose, shield, ship, bayShutter }) => shield
       ? shieldContains(piece.position, shield, pose.position, pose.orientation, piece.radius)
       : traceHull(piece.position, piece.position, piece.radius, pose.position, pose.orientation, ship, bayShutter?.closed) !== null)) return false;
@@ -583,6 +590,7 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     warhead,
     craftType: playerShip ? 'battleship' : interceptorCraft ? 'interceptor' : gunner ? 'gunner' : 'torpedo',
     collisionRadius,
+    collisionAvoidance: interceptorCraft ? createInterceptorAssist() : null,
     gunner,
     weapon: gunner ? {
       profile: profile.weapon,
@@ -610,7 +618,7 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     warships,
     mission,
     school,
-    duelOpponent,
+    dogfight: null,
     torpedoSignature: school || playerShip || interceptorCraft ? null : 'silent',
     ship,
     ambush,
@@ -623,6 +631,16 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
     result: null,
     boundaryWarning: false,
   };
+  if (duel) {
+    const trainedAI = dogfightOptions?.trainedAI !== false;
+    const options = trainedAI ? { startVariation: 1, pairStarts: dogfightSize(dogfightOptions?.teamSize) >= 3, ...dogfightOptions }
+      : dogfightOptions;
+    state.dogfight = createDogfight(state, options);
+    if (trainedAI) {
+      enableDogfightSelfPlay(state, INTERCEPTOR_STATS.integrity, true);
+      state.dogfight.livePolicy = createLiveDogfightPolicy(state);
+    }
+  }
   updateTravel(state);
   if (playerShip) state.capital = createPlayerBattleship(state);
   for (const cloud of state.smoke) cloud.previousPosition.copy(cloud.position);
@@ -674,6 +692,8 @@ export function createFlight(configurationId, missionId = 'listening-post', prev
       resetInterceptorBeam(interceptor);
       interceptor.contact = null;
       interceptor.contactRemaining = 0;
+      interceptor.combatFire = false;
+      if (interceptor.combatPilot) interceptor.combatPilot.active = false;
     }
   }
   return state;
@@ -1254,7 +1274,7 @@ function applyWeaponHit(state, contact, point, amount = 1, round = null, profile
     const { interceptor } = contact;
     interceptor.integrity -= profile.interceptor * amount;
     const destroyed = interceptor.integrity <= EPSILON;
-    if (destroyed && interceptor !== state.duelOpponent) destroyInterceptor(state, interceptor);
+    if (destroyed && !state.dogfight) destroyInterceptor(state, interceptor);
     weapon.hitSummary = `${interceptorName(interceptor)} ${destroyed ? 'down' : 'hit'}`;
     return;
   }
@@ -1453,8 +1473,13 @@ function advancePlayerInterceptorBeam(state, fire, elapsed) {
   if (!beam || beam.pointDefense) return;
   beam.from.copy(state.position).addScaledVector(beam.direction, beamMuzzle);
   beam.to.copy(beam.from).addScaledVector(beam.direction, weapon.profile.range);
-  const contact = traceWeapon(state, beam.from, beam.to, false, beamRadius, 1, 0, beamRadius);
-  beam.hit = Boolean(contact && !beam.warning);
+  const contact = state.dogfight ? traceDogfightBeam(state, state, beam.from, beam.to)
+    : traceWeapon(state, beam.from, beam.to, false, beamRadius, 1, 0, beamRadius);
+  if (state.dogfight?.controlledPilots && !beam.warning && !beam.blockedByAlly && contact?.interceptor?.team === state.team) {
+    beam.blockedByAlly = true;
+    weapon.allyBlockedShots = (weapon.allyBlockedShots ?? 0) + 1;
+  }
+  beam.hit = Boolean(contact && !beam.warning && (!state.dogfight || contact.interceptor?.team !== state.team));
   if (contact) beam.to.lerp(beam.from, 1 - contact.fraction);
   if (beam.hit && !beam.damageDealt) {
     beam.damageDealt = true;
@@ -1926,8 +1951,8 @@ function finishFlight(state) {
   }
   if (state.capital) state.capital.bowDefense.beam = null;
   const { result, warships } = state;
-  if (state.duelOpponent) {
-    result.success = result.kind === 'duel-win' || result.kind === 'duel-wreck';
+  if (state.dogfight) {
+    result.success = result.winner === 'green';
     result.ambushEnded = true;
   } else {
     const warship = result.warship ?? warships.find(isActiveWarship) ?? warships[0];
@@ -2048,6 +2073,15 @@ function advanceWarships(state, dt) {
 
 export function stepFlight(state, input = {}, dt = FIXED_STEP) {
   if (state.result) return;
+  if (state.dogfight?.livePolicy) {
+    stepDogfightPolicyTeam(state, liveDogfightInputs(state, input), dt);
+    observeLiveDogfightStep(state.dogfight);
+    return;
+  }
+  if (dogfightIsWatching(state)) {
+    stepDogfight(state, dt);
+    return;
+  }
   const normalBoost = input.boost && !input.brake ? 1 : 0;
   const doubleBoost = input.fire && !input.brake && state.doubleBoostRemaining > EPSILON;
   const boostStep = doubleBoost ? Math.min(dt, state.doubleBoostRemaining) : dt;
@@ -2055,6 +2089,138 @@ export function stepFlight(state, input = {}, dt = FIXED_STEP) {
   if (!state.result && dt - boostStep > EPSILON) {
     stepFlightSegment(state, input, dt - boostStep, normalBoost);
   }
+}
+
+export function enableDogfightSelfPlay(state, pilotIntegrity = INTERCEPTOR_STATS.integrity, useTeamControls = false) {
+  const { dogfight } = state;
+  dogfight.pilotIntegrity = pilotIntegrity;
+  state.integrity = pilotIntegrity;
+  state.direction = FORWARD.clone().applyQuaternion(state.orientation);
+  Object.defineProperties(state, {
+    beam: { get: () => state.weapon.beam },
+    beamCooldown: { get: () => state.weapon.cooldown },
+  });
+  const pilots = [...dogfight.green, ...dogfight.red];
+  for (const pilot of pilots) {
+    if (pilot !== state) enableDogfightWingPilot(state, pilot, pilotIntegrity);
+  }
+  dogfight.controlledRed = dogfight.red[0];
+  if (dogfight.teamSize > 1 || useTeamControls) {
+    dogfight.controlledPilots = pilots;
+    dogfight.controlledMotion = pilots.map(() => ({ linear: new Vector3(), angular: new Vector3(), boost: 0, canFire: false }));
+  }
+}
+
+function enableDogfightWingPilot(state, pilot, integrity) {
+  const { dogfight, profile, mission, debris, rounds, warships, smoke, interceptors, weapon, collisionRadius } = state;
+  Object.assign(pilot, {
+    dogfight, profile, mission, debris, rounds, warships, smoke, interceptors, collisionRadius,
+    integrity, pilotControlled: true, dryMass: profile.dryMass, mass: profile.dryMass, fuelRemaining: 0,
+    angularVelocity: new Vector3(), travel: new Vector3(), speed: 0, boostLevel: 0,
+    rcsLevels: new Float32Array(RCS_JETS.length), weapon: { ...weapon }, collisionAvoidance: createInterceptorAssist(),
+  });
+  updateTravel(pilot);
+  Object.defineProperties(pilot, {
+    time: { get: () => state.time },
+    boosting: { get: () => pilot.boostLevel > 0 },
+    beam: { get: () => pilot.weapon.beam },
+    beamCooldown: { get: () => pilot.weapon.cooldown },
+    result: { get: () => state.result },
+  });
+}
+
+const greenLinear = new Vector3();
+const greenAngular = new Vector3();
+const redLinear = new Vector3();
+const redAngular = new Vector3();
+
+function prepareDogfightPilot(pilot, input, dt, linear, angular) {
+  const boost = resolveFlightControls(pilot, input, dt, Number(Boolean(input.boost && !input.brake)), 0, 0);
+  linear.copy(rcsAcceleration);
+  angular.copy(angularAcceleration);
+  return boost;
+}
+
+function moveDogfightPilot(pilot, input, dt, boost, linear, angular) {
+  rcsAcceleration.copy(linear);
+  angularAcceleration.copy(angular);
+  pilot.previousPosition.copy(pilot.position);
+  pilot.previousOrientation.copy(pilot.orientation);
+  advanceFlight(pilot, pilot.profile.boostThrust * boost, 0, dt);
+  pilot.direction.copy(FORWARD).applyQuaternion(pilot.orientation);
+  updateDogfightPilot(pilot, input.brake, boost);
+}
+
+function advanceCarrierPilotMotion(flight, pilot, input, dt) {
+  if (!pilot.profile) {
+    pilot.profile = TORPEDO_CONFIGS.interceptor;
+    pilot.mass = pilot.profile.dryMass;
+    pilot.fuelRemaining = 0;
+    pilot.collisionRadius = INTERCEPTOR_STATS.radius;
+    pilot.rcsLevels = new Float32Array(RCS_JETS.length);
+    pilot.collisionAvoidance = createInterceptorAssist();
+  }
+  const { time, debris, warships, interceptors } = flight;
+  Object.assign(pilot, { time, debris, warships, interceptors });
+  pilot.previousPosition.copy(pilot.position);
+  pilot.previousOrientation.copy(pilot.orientation);
+  const boost = resolveFlightControls(pilot, input, dt, Number(Boolean(input.boost && !input.brake)), 0, 0);
+  advanceFlight(pilot, pilot.profile.boostThrust * boost, 0, dt);
+  if (input.brake && pilot.speed < BRAKE_STOP_SPEED) pilot.velocity.set(0, 0, 0);
+  pilot.boostLevel = boost;
+}
+
+export function stepDogfightSelfPlay(green, greenInput, redInput, dt = FIXED_STEP) {
+  if (green.result) return;
+  const { controlledRed: red } = green.dogfight;
+  // Both collision assists see the same start-of-tick positions.
+  const greenBoost = prepareDogfightPilot(green, greenInput, dt, greenLinear, greenAngular);
+  const redBoost = prepareDogfightPilot(red, redInput, dt, redLinear, redAngular);
+  moveDogfightPilot(green, greenInput, dt, greenBoost, greenLinear, greenAngular);
+  moveDogfightPilot(red, redInput, dt, redBoost, redLinear, redAngular);
+  stepDogfight(green, dt, () => {
+    const redCanFire = red.integrity > EPSILON;
+    if (green.integrity > EPSILON) advanceWeapon(green, greenInput.fire, dt);
+    if (redCanFire) advanceWeapon(red, redInput.fire, dt);
+  });
+  updateTravel(green);
+  updateTravel(red);
+  red.phase = red.beam ? (red.beam.warning ? 'beam-aim' : 'beam-fire') : 'chase';
+}
+
+export function stepDogfightPolicyTeam(state, inputs, dt = FIXED_STEP) {
+  if (state.result) return;
+  const { controlledPilots: pilots, controlledMotion: motion } = state.dogfight;
+  // Each pilot's collision assist uses the same start-of-tick positions.
+  for (const [index, pilot] of pilots.entries()) {
+    if (pilot.integrity <= EPSILON) continue;
+    const move = motion[index];
+    move.boost = prepareDogfightPilot(pilot, inputs[index], dt, move.linear, move.angular);
+  }
+  for (const [index, pilot] of pilots.entries()) {
+    if (pilot.integrity <= EPSILON) continue;
+    const { boost, linear, angular } = motion[index];
+    moveDogfightPilot(pilot, inputs[index], dt, boost, linear, angular);
+  }
+  stepDogfight(state, dt, () => {
+    for (const [index, pilot] of pilots.entries()) motion[index].canFire = pilot.integrity > EPSILON;
+    for (const [index, pilot] of pilots.entries()) {
+      if (motion[index].canFire) advanceWeapon(pilot, inputs[index].fire, dt);
+    }
+  });
+  for (const pilot of pilots) {
+    updateTravel(pilot);
+    if (pilot !== state) pilot.phase = pilot.beam ? (pilot.beam.warning ? 'beam-aim' : 'beam-fire') : 'chase';
+  }
+}
+
+function stepDogfight(state, dt, firePlayer) {
+  const verdict = advanceDogfight(state, dt, firePlayer);
+  if (!verdict) return;
+  state.result = makeResult('dogfight', verdict.lastDown.position.clone());
+  state.result.winner = verdict.winner;
+  state.result.impactOrientation = verdict.lastDown.orientation.clone();
+  finishFlight(state);
 }
 
 function stepFlightSegment(state, input, duration, boostLevel) {
@@ -2089,8 +2255,156 @@ function sweepPlayerHull(state, dt) {
   return { contact, attack, cover };
 }
 
+const avoidanceVelocity = new Vector3();
+const avoidanceEnd = new Vector3();
+const avoidanceRelativeEnd = new Vector3();
+const obstaclePosition = new Vector3();
+const obstacleVelocity = new Vector3();
+const avoidanceOffset = new Vector3();
+const predictedOffset = new Vector3();
+const avoidanceLocal = new Vector3();
+const avoidanceManual = new Vector3();
+const predictedFighterVelocity = new Vector3();
+const avoidanceBoostDirection = new Vector3();
+
+function scanInterceptorCollision(state, boostRequested) {
+  const { position, velocity, orientation, collisionRadius, profile, collisionAvoidance: assist } = state;
+  assist.nextScanAt = state.time + INTERCEPTOR_AVOIDANCE_SCAN_INTERVAL;
+  assist.boostRequested = boostRequested;
+  const previousObstacle = assist.obstacle;
+  const padding = collisionRadius + INTERCEPTOR_AVOIDANCE_MARGIN;
+  const horizon = Math.min(5.2, 1.3 + velocity.length() / 98 + (boostRequested ? .5 : 0));
+  avoidanceVelocity.copy(rcsAcceleration).applyQuaternion(orientation).multiplyScalar(.45).add(velocity);
+  if (boostRequested) {
+    avoidanceBoostDirection.copy(FORWARD).applyQuaternion(orientation);
+    avoidanceVelocity.addScaledVector(avoidanceBoostDirection, .45 * profile.boostThrust / state.mass);
+  }
+  avoidanceVelocity.clampLength(0, INTERCEPTOR_STATS.maxSpeed);
+  avoidanceEnd.copy(position).addScaledVector(avoidanceVelocity, horizon);
+  assist.obstacle = null;
+  assist.label = '';
+  let first = Infinity;
+
+  function consider(obstacle, center, motion, fraction, label) {
+    if (fraction === null || fraction >= first) return;
+    if (fraction <= EPSILON && predictedOffset.subVectors(center, position)
+      .dot(avoidanceRelativeEnd.subVectors(avoidanceVelocity, motion)) <= 0) return;
+    first = fraction;
+    assist.obstacle = obstacle;
+    assist.label = label;
+    obstaclePosition.copy(center);
+    obstacleVelocity.copy(motion);
+  }
+
+  const wreck = traceDebris(state.debris, position, avoidanceEnd, padding, 0, horizon);
+  if (wreck) consider(wreck.piece, wreck.piece.position, wreck.piece.velocity, wreck.fraction, 'wreckage');
+  for (const warship of state.warships) {
+    if (!isActiveWarship(warship)) continue;
+    const { scout, shield } = warship;
+    avoidanceRelativeEnd.copy(avoidanceEnd).addScaledVector(scout.velocity, -horizon);
+    const hit = traceWarship(warship, position, avoidanceRelativeEnd, false, padding);
+    if (!hit) continue;
+    if (hit.shield) avoidanceOffset.set(0, 0, shield.offsetZ);
+    else avoidanceOffset.copy(hit.box.min).lerp(hit.box.max, .5);
+    avoidanceOffset.applyQuaternion(scout.orientation).add(scout.position);
+    consider(warship, avoidanceOffset, scout.velocity, hit.fraction, warship.name);
+  }
+  const nearbyFighters = state.dogfight ? [...state.interceptors, ...state.dogfight.green] : state.interceptors;
+  for (const interceptor of nearbyFighters) {
+    if (interceptor === state || interceptor === state.owner) continue;
+    const motion = interceptor.velocity ?? predictedFighterVelocity.subVectors(interceptor.position, interceptor.previousPosition)
+      .multiplyScalar(1 / FIXED_STEP).clampLength(0, INTERCEPTOR_STATS.maxSpeed * 1.3);
+    avoidanceRelativeEnd.copy(interceptor.position).addScaledVector(motion, horizon);
+    const fraction = traceMovingSphere(position, avoidanceEnd, interceptor.position, avoidanceRelativeEnd, interceptor.radius + padding);
+    consider(interceptor, interceptor.position, motion, fraction, 'another interceptor');
+  }
+  if (!assist.obstacle) return;
+
+  const { approach, side, acceleration } = assist;
+  avoidanceRelativeEnd.subVectors(avoidanceVelocity, obstacleVelocity);
+  if (assist.obstacle !== previousObstacle) {
+    approach.copy(avoidanceRelativeEnd).normalize();
+    if (approach.lengthSq() <= EPSILON) approach.subVectors(obstaclePosition, position).normalize();
+  }
+  const closingSpeed = Math.max(0, avoidanceRelativeEnd.dot(approach));
+  avoidanceOffset.subVectors(position, obstaclePosition);
+  avoidanceOffset.addScaledVector(approach, -avoidanceOffset.dot(approach));
+  if (avoidanceOffset.lengthSq() < 16) {
+    avoidanceOffset.set(1, 0, 0).applyQuaternion(orientation);
+    avoidanceOffset.addScaledVector(approach, -avoidanceOffset.dot(approach));
+    if (avoidanceOffset.lengthSq() < .05) {
+      avoidanceOffset.set(0, 1, 0).applyQuaternion(orientation);
+      avoidanceOffset.addScaledVector(approach, -avoidanceOffset.dot(approach));
+    }
+  }
+  // Keep the chosen passing side until this obstacle is clear.
+  if (assist.obstacle === previousObstacle && avoidanceOffset.dot(side) < 0) avoidanceOffset.negate();
+  side.copy(avoidanceOffset).normalize();
+  const urgency = 1 - Math.min(1, first * horizon / 3);
+  const deceleration = Math.min(80, closingSpeed) * (.8 + .2 * urgency);
+  acceleration.copy(side).multiplyScalar(38).addScaledVector(approach, -deceleration);
+}
+
+function updateDogfightPilot(state, braking, boostLevel) {
+  if (braking && state.speed < BRAKE_STOP_SPEED) state.velocity.set(0, 0, 0);
+  state.boostLevel = boostLevel;
+  state.rcsBurning = state.rcsLevels.some((level) => level > EPSILON);
+  state.braking = Boolean(braking && rcsAcceleration.lengthSq() > EPSILON);
+  const radius = state.mission.boundaryRadius;
+  state.boundaryWarning = state.position.lengthSq() >= (radius * .84) ** 2;
+  const exit = traceBoundary(state.previousPosition, state.position, radius);
+  if (exit !== null) {
+    state.position.lerpVectors(state.previousPosition, state.position, exit);
+    state.integrity = 0;
+    state.lossCause = 'boundary';
+  }
+}
+
+function resolveFlightControls(state, input, dt, boostLevel, rcsFuel, weaponFlow) {
+  const { profile } = state;
+  const braking = Boolean(input.brake);
+  if (braking) {
+    // Limit the last pulse by the largest possible impulse over this step, including fuel loss.
+    const maximumFlow = Math.min(RCS_JETS.length * rcsFuel + weaponFlow, state.fuelRemaining / dt);
+    const maximumImpulse = impulsePerForce(state.mass, maximumFlow, dt);
+    brakeAcceleration.copy(state.velocity).multiplyScalar(-1 / (state.mass * maximumImpulse))
+      .applyQuaternion(sampleOrientation.copy(state.orientation).invert());
+  }
+  const piloting = state.torpedoSignature !== 'silent' || boostLevel || weaponFlow > 0 ||
+    input.pitch || input.yaw || input.roll || input.strafe || input.lift || input.reverse || braking;
+  if (piloting) {
+    resolveRcs(state.rcsLevels, state.angularVelocity, input, dt,
+      rcsAcceleration, angularAcceleration, state.mass, profile, braking ? brakeAcceleration : null);
+  } else {
+    // Silent drift includes passive tumble. A flight command enables the rate controller.
+    state.rcsLevels.fill(0);
+    rcsAcceleration.set(0, 0, 0);
+    angularAcceleration.set(0, 0, 0);
+  }
+  const assist = state.collisionAvoidance;
+  if (assist?.enabled) {
+    const boostRequested = boostLevel > 0;
+    if (state.time >= assist.nextScanAt - EPSILON || assist.boostRequested !== boostRequested) {
+      scanInterceptorCollision(state, boostRequested);
+    }
+    if (assist.obstacle) {
+      const inverse = sampleOrientation.copy(state.orientation).invert();
+      avoidanceLocal.copy(assist.acceleration).applyQuaternion(inverse);
+      avoidanceManual.copy(rcsAcceleration);
+      // Keep useful manual thrust while dropping the component that fights the correction.
+      const opposing = avoidanceManual.dot(avoidanceLocal);
+      if (opposing < 0) avoidanceManual.addScaledVector(avoidanceLocal, -opposing / avoidanceLocal.lengthSq());
+      avoidanceLocal.addScaledVector(avoidanceManual, .4);
+      resolveRcs(state.rcsLevels, state.angularVelocity, input, dt,
+        rcsAcceleration, angularAcceleration, state.mass, profile, avoidanceLocal);
+      if (boostRequested && avoidanceBoostDirection.copy(FORWARD).applyQuaternion(state.orientation).dot(assist.approach) > .1) boostLevel = 0;
+    }
+  }
+  return boostLevel;
+}
+
 function advanceFlightStep(state, input, dt, boostLevel) {
-  const { capital, gunner, debris, interceptors, interceptorWrecks, flakBursts, mission, warships, duelOpponent } = state;
+  const { capital, gunner, debris, interceptors, interceptorWrecks, flakBursts, mission, warships } = state;
   const { dryMass, warhead, profile } = state;
   if (!profile.interceptor && state.fuelRemaining <= 0) {
     state.fuelRemaining = 0;
@@ -2134,24 +2448,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   const weaponFlow = fireWeapon && state.weapon?.beam?.warning === false ? (state.weapon.profile.fuelFlow ?? 0) : 0;
   const rcsFuel = profile.interceptor ? 0 : profile.rcsFuelPerLevel ?? RCS_FUEL_PER_LEVEL;
   const braking = Boolean(input.brake);
-  if (braking) {
-    // Limit the last pulse by the largest possible impulse over this step, including fuel loss.
-    const maximumFlow = Math.min(RCS_JETS.length * rcsFuel + weaponFlow, state.fuelRemaining / dt);
-    const maximumImpulse = impulsePerForce(state.mass, maximumFlow, dt);
-    brakeAcceleration.copy(state.velocity).multiplyScalar(-1 / (state.mass * maximumImpulse))
-      .applyQuaternion(sampleOrientation.copy(state.orientation).invert());
-  }
-  const piloting = state.torpedoSignature !== 'silent' || boostLevel || weaponFlow > 0 ||
-    input.pitch || input.yaw || input.roll || input.strafe || input.lift || input.reverse || braking;
-  if (piloting) {
-    resolveRcs(state.rcsLevels, state.angularVelocity, input, dt,
-      rcsAcceleration, angularAcceleration, state.mass, profile, braking ? brakeAcceleration : null);
-  } else {
-    // Silent drift includes passive tumble. A flight command enables the rate controller.
-    state.rcsLevels.fill(0);
-    rcsAcceleration.set(0, 0, 0);
-    angularAcceleration.set(0, 0, 0);
-  }
+  boostLevel = resolveFlightControls(state, input, dt, boostLevel, rcsFuel, weaponFlow);
   const rcsFlow = rcsFuelRate(state.rcsLevels) * rcsFuel;
   const thrust = profile.boostThrust * boostLevel;
   const mainFlow = profile.interceptor ? 0 : profile.fuelMass / profile.boostReserve * boostLevel;
@@ -2163,6 +2460,12 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   state.previousOrientation.copy(state.orientation);
   advanceWarships(state, stepTime);
   const impulse = advanceFlight(state, thrust, fuelRate, stepTime);
+  if (state.dogfight) {
+    updateDogfightPilot(state, braking, boostLevel);
+    stepDogfight(state, stepTime, () => advanceWeapon(state, fireWeapon, stepTime));
+    updateTravel(state);
+    return;
+  }
   for (const warship of warships) {
     if (!isActiveWarship(warship)) continue;
     const { bayShutter, ship, scout } = warship;
@@ -2175,8 +2478,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     }
     if (!state.school) updateShipTracking(scout, state.position, debris, state.smoke, state.torpedoSignature);
   }
-  if (duelOpponent) advanceDuelOpponent(duelOpponent, state.position, debris, mission.boundaryRadius, stepTime);
-  else advanceInterceptors(state, stepTime, traceHull, traceScoutHullMotion);
+  advanceInterceptors(state, stepTime, traceHull, traceScoutHullMotion, advanceCarrierPilotMotion);
 
   const { contact, attack, cover } = sweepPlayerHull(state, stepTime);
   const boundary = traceBoundary(state.previousPosition, state.position, mission.boundaryRadius);
@@ -2192,11 +2494,6 @@ function advanceFlightStep(state, input, dt, boostLevel) {
   if (cover && (!kind || cover.fraction < fraction)) {
     fraction = cover.fraction;
     kind = 'debris';
-  }
-  const redCover = duelOpponent && traceDebris(debris, duelOpponent.previousPosition, duelOpponent.position, duelOpponent.radius, 0, stepTime);
-  if (redCover && (!kind || redCover.fraction < fraction)) {
-    fraction = redCover.fraction;
-    kind = 'red-debris';
   }
   if (boundary !== null && (!kind || boundary < fraction)) {
     fraction = boundary;
@@ -2280,7 +2577,7 @@ function advanceFlightStep(state, input, dt, boostLevel) {
       flakBursts[index].remaining -= elapsed;
       if (flakBursts[index].remaining <= 0) flakBursts.splice(index, 1);
     }
-    if (debris.length && !state.school && !duelOpponent) resolveDebrisImpacts(state, elapsed);
+    if (debris.length && !state.school) resolveDebrisImpacts(state, elapsed);
     if (kind === 'debris' && cover.piece.bounceStepDuration) {
       debrisContact = traceDebris(debris, state.previousPosition, state.position, state.collisionRadius, -elapsed, 0);
       if (!debrisContact) {
@@ -2302,25 +2599,12 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     updateTravel(state);
   }
 
-  if (kind === 'red-debris') {
-    kind = null;
-    if (deflectGentleContact(duelOpponent, redCover.piece, duelOpponent.radius)) {
-      resumeStep = true;
-    } else {
-      duelOpponent.integrity = 0;
-      destroyInterceptor(state, duelOpponent);
-      state.result = makeResult('duel-wreck', duelOpponent.position.clone());
-      state.result.wreck = redCover.piece;
-    }
-  }
-
   if (kind === 'interceptor' && capital) {
     destroyInterceptor(state, attack.interceptor);
     damagePlayer(state, 'interceptor-collision', 1, null, { shield: false }, attack.interceptor);
   } else if (kind === 'interceptor') {
     const { interceptor } = attack;
     destroyInterceptor(state, interceptor);
-    if (duelOpponent) state.integrity = interceptor.integrity = 0;
     if (warhead?.id === 'emi') state.result = detonateEmi(state, state.position);
     if (!state.result || state.result.kind === 'emi-miss') {
       const point = interceptor.position.clone().sub(state.position).setLength(state.collisionRadius).add(state.position);
@@ -2337,10 +2621,6 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     state.result = detonateEmi(state, state.position, kind, contact.warship);
   } else if (kind === 'boundary' || kind === 'shield' || kind === 'debris') {
     state.result = makeResult(kind, state.position.clone());
-    if (duelOpponent && kind === 'debris') {
-      state.integrity = 0;
-      state.result.wreck = debrisContact.piece;
-    }
     if (kind === 'shield') {
       contact.warship.shield.flash = .24;
       state.result.warship = contact.warship;
@@ -2371,11 +2651,8 @@ function advanceFlightStep(state, input, dt, boostLevel) {
     if (!state.result && interceptors.length) {
       for (const interceptor of interceptors) advanceInterceptorDefenseAim(state, interceptor, interceptor.position);
       if (state.mines.length) advanceGuardMineDefense(state);
+      commitInterceptorOffense(interceptors);
       advanceInterceptorFire(state, hitPlayerBeam);
-    }
-    if (duelOpponent?.integrity <= 0) {
-      destroyInterceptor(state, duelOpponent);
-      state.result = makeResult(state.integrity > 0 ? 'duel-win' : 'duel-draw', duelOpponent.position.clone());
     }
     if (!state.result && !profile.interceptor && state.fuelRemaining === 0) state.result = makeResult('fuel', state.position.clone());
     if (!state.result && !state.school) {

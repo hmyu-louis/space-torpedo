@@ -132,6 +132,25 @@
       </section>
 
       <form class="garage-console" aria-label="Craft loadout">
+        <fieldset id="dogfight-setup" class="part-family" hidden>
+          <legend>Dogfight setup</legend>
+          <div class="dogfight-options">
+            <label class="setting-input">Team size
+              <select id="dogfight-size">
+                <option value="1">1 vs 1</option>
+                <option value="2">2 vs 2</option>
+                <option value="3">3 vs 3</option>
+                <option value="4">4 vs 4</option>
+              </select>
+            </label>
+            <label class="setting-input">Play mode
+              <select id="dogfight-mode">
+                <option value="pilot">Pilot Green 1</option>
+                <option value="spectator">Watch AI vs AI</option>
+              </select>
+            </label>
+          </div>
+        </fieldset>
         <fieldset id="craft-configurations" class="part-family">
           <legend>Craft configuration</legend>
           <div class="parts torpedo-configurations">
@@ -237,12 +256,15 @@
           <span id="launch-label">Start Flight School</span>
           <span class="launch-arrow" aria-hidden="true"></span>
         </button>
+        <button id="open-dogfight-replay" class="button button-quiet" type="button" hidden>Open replay</button>
+        <input id="dogfight-replay-file" type="file" accept=".json,application/json" hidden />
+        <p id="dogfight-replay-error" class="garage-ambush-progress" role="alert" hidden></p>
         <button id="skip-school" class="button button-quiet" type="button" hidden>Skip to Listening Post</button>
         <button id="end-ambush" class="button button-quiet" type="button" hidden>End ambush</button>
         <p id="garage-record" class="garage-record" hidden></p>
       </form>
 
-      <section class="control-guide" aria-label="Keyboard controls">
+      <section id="pilot-control-guide" class="control-guide" aria-label="Keyboard controls">
         <div><kbd>W</kbd> Nose down <kbd>S</kbd> Nose up</div>
         <div><span>Yaw</span><kbd>A</kbd><kbd>D</kbd></div>
         <div><span>Roll</span><kbd>Q</kbd><kbd>E</kbd></div>
@@ -250,11 +272,18 @@
         <div><span>Main boost</span><kbd>Shift</kbd></div>
         <div><span>Reverse RCS</span><kbd>R</kbd></div>
         <div><span>Brake to a stop</span><kbd>B</kbd></div>
+        <div class="interceptor-only"><span>Toggle collision assist</span><kbd>X</kbd></div>
         <div class="gunner-only"><span>Fire</span><kbd>Space</kbd></div>
         <div class="torpedo-only"><span>Trigger warhead</span><kbd>Space</kbd></div>
         <div class="battleship-only"><span>Fire bow beam</span><kbd>Space</kbd></div>
         <div class="battleship-only"><span>Fire heavy volley</span><kbd>F</kbd></div>
         <div class="battleship-only"><span>Switch bridge</span><kbd>Tab</kbd></div>
+        <div><span>Camera</span><kbd>C</kbd></div>
+        <div><span>Toggle zoom</span><kbd>Z</kbd></div>
+        <div><span>Pause</span><kbd>Esc</kbd></div>
+      </section>
+      <section id="spectator-control-guide" class="control-guide" aria-label="Spectator controls" hidden>
+        <div><span>Next Green interceptor</span><kbd>T</kbd></div>
         <div><span>Camera</span><kbd>C</kbd></div>
         <div><span>Toggle zoom</span><kbd>Z</kbd></div>
         <div><span>Pause</span><kbd>Esc</kbd></div>
@@ -271,6 +300,9 @@
           <p id="flight-mission-objective">Sink the Scout before it escapes the wreck zone.</p>
           <button id="warship-button" class="button button-quiet" type="button" aria-keyshortcuts="Y" hidden>
             <kbd aria-hidden="true">Y</kbd><span class="visually-hidden">Next warship. Tracked:</span><span id="warship-label"></span>
+          </button>
+          <button id="dogfight-follow" class="button button-quiet" type="button" aria-keyshortcuts="T" hidden>
+            <kbd aria-hidden="true">T</kbd><span id="dogfight-follow-label" aria-live="polite"></span>
           </button>
           <p id="flight-scout-action" class="scout-action" role="status" hidden></p>
           <p id="flight-defense" class="scout-action" role="status">Hull 2/2</p>
@@ -297,6 +329,10 @@
               <kbd aria-hidden="true">Esc</kbd> Pause
             </button>
           </div>
+          <button id="collision-assist-toggle" class="button button-quiet" type="button" aria-label="Collision assist"
+            aria-pressed="true" aria-keyshortcuts="X" aria-describedby="collision-assist-status" data-state="on" hidden>
+            <kbd aria-hidden="true">X</kbd><span>Collision assist</span><strong id="collision-assist-status">On</strong>
+          </button>
           <div id="flight-weapon-panel" class="flight-weapon">
             <kbd id="flight-weapon-key">Space</kbd>
             <span class="eyebrow" id="flight-weapon-name">Cannon</span>
@@ -313,6 +349,7 @@
             <div class="radar-legend" aria-hidden="true">
               <span id="radar-ship-name">Scout</span><span id="radar-interceptor-name" hidden>Red screen</span>
               <span id="radar-guard-name" hidden>Blue guards</span>
+              <span id="radar-ally-name" hidden>Green wing</span>
               <span id="radar-mine-name" hidden>Mines</span>
             </div>
           </figure>

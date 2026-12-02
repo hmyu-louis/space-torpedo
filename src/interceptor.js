@@ -1,17 +1,14 @@
 import { Quaternion, Vector3 } from 'three';
+import { advanceCarrierCombatPilot } from './carrier-interceptor-ai.js';
 import { traceDebris } from './debris.js';
+import { INTERCEPTOR_STATS } from './interceptor-spec.js';
 import { LASER_PRE_AIM } from './laser.js';
 import { isActiveWarship } from './ships.js';
 import { smokeObscures } from './smoke.js';
 
 const LAUNCH_SPEED = 240;
 const LAUNCH_TIME = .8;
-export const INTERCEPTOR_STATS = Object.freeze({
-  radius: 10, integrity: 2, chaseSpeed: 135, maxSpeed: 460, turnRate: Math.PI * 1.3,
-  beamRange: 2000, beamRadius: .8, beamMuzzle: 9, beamDamage: 1, shieldDamage: 8,
-  pulseTime: .24, cooldown: 2.6,
-  defensePulseTime: .16, defenseCooldown: 1.35,
-});
+export { INTERCEPTOR_STATS };
 const { chaseSpeed: CHASE_SPEED, maxSpeed: CRUISE_INTERCEPT_SPEED, turnRate: TURN_RATE,
   pulseTime: BEAM_FIRE_TIME, cooldown: BEAM_COOLDOWN,
   defensePulseTime: POINT_DEFENSE_PULSE, defenseCooldown: POINT_DEFENSE_COOLDOWN } = INTERCEPTOR_STATS;
@@ -19,17 +16,17 @@ const GUARD_PATROL_SPEED = 108;
 const GUARD_ENGAGE_RANGE = 1450;
 const GUARD_LEASH = 1800;
 export const GUARD_STATION_RADIUS = 1000;
-export const SCREEN_RADIUS = 3000;
+export const SCREEN_RADIUS = 2400;
+export const SCREEN_GUARD_RADIUS = 2400;
+export const MAX_ENGAGED_RED_SQUADRONS = 3;
 const MEMBERS_PER_SQUADRON = 3;
-const SCREEN_DEPTH = 1200;
-const SCREEN_INNER_EDGE = SCREEN_RADIUS - SCREEN_DEPTH;
-const SCREEN_OUTER_EDGE = SCREEN_RADIUS + SCREEN_DEPTH;
-const SCREEN_TRACK_RANGE = 4200;
+const SCREEN_INNER_EDGE = Math.max(0, SCREEN_RADIUS - SCREEN_GUARD_RADIUS);
+const SCREEN_OUTER_EDGE = SCREEN_RADIUS + SCREEN_GUARD_RADIUS;
 const SCREEN_HANDOFF_MARGIN = 200 * Math.SQRT2;
 const CONTACT_MEMORY = 6;
 const BREAK_OFF_RANGE = 135;
-const FIRING_DISTANCE = 1550;
 export const INTERCEPTOR_BEAM_RANGE = INTERCEPTOR_STATS.beamRange;
+const SCREEN_CONTACT_REACH = SCREEN_GUARD_RADIUS + INTERCEPTOR_BEAM_RANGE;
 const EPSILON = 1e-8;
 
 const desiredDirection = new Vector3();
@@ -54,6 +51,11 @@ const screenSectors = [
   { name: 'Ventral', axis: 'y', sign: -1 },
 ];
 const OTHER_AXES = { x: ['y', 'z'], y: ['x', 'z'], z: ['x', 'y'] };
+const screenCenters = screenSectors.map(({ axis, sign }) => {
+  const center = new Vector3();
+  center[axis] = sign * SCREEN_RADIUS;
+  return center;
+});
 const bypassPoints = [
   new Vector3(-720, 0, 0),
   new Vector3(720, 0, 0),
@@ -110,19 +112,23 @@ function createInterceptor(id, position, direction, waypoints) {
   };
 }
 
-export const DUEL_OPPONENT_NAME = 'Red Interceptor';
 const DUEL_TRACK_INTERVAL = .18;
 
-export function createDuelOpponent(position, targetPosition) {
+export function createDogfightFighter(team, slot, position, targetPosition, random) {
   const direction = targetPosition.clone().sub(position).normalize();
   return {
-    ...createInterceptor('duel-red', position, direction, []),
-    duel: true,
+    ...createInterceptor(`${team}-${slot + 1}`, position, direction, []),
+    team, slot,
     phase: 'chase',
     velocity: new Vector3(),
     trackedPosition: targetPosition.clone(),
-    trackIn: 0,
-    strafeSide: Math.random() < .5 ? -1 : 1,
+    targetPosition: targetPosition.clone(),
+    targetVelocity: new Vector3(),
+    avoidance: new Vector3(),
+    trackIn: random() * DUEL_TRACK_INTERVAL,
+    strafeSide: random() < .5 ? -1 : 1,
+    preferredRange: 800 + 430 * random(),
+    attackIn: 2 + 2.8 * random(),
   };
 }
 
@@ -188,7 +194,7 @@ export function createInterceptorWing(warships) {
 }
 
 export function interceptorName(interceptor) {
-  if (interceptor.duel) return DUEL_OPPONENT_NAME;
+  if (interceptor.team) return `${interceptor.team === 'green' ? 'Green' : 'Red'} ${interceptor.slot + 1}`;
   const group = interceptor.guardShip ? 'Guard' : `Red ${screenSectors[interceptor.screenSector].name}`;
   return `${group} ${interceptor.id}`;
 }
@@ -221,7 +227,7 @@ export function interceptorCanIntercept(interceptor) {
   if (!home || !isActiveWarship(home) || beamSuppression > EPSILON || beamCooldown > EPSILON || beam) return false;
   if (guardShip) return position.distanceToSquared(home.scout.position) < GUARD_LEASH ** 2;
   return phase !== 'launch' && phase !== 'deploy' && phase !== 'return' &&
-    positionInScreen(position, home, screenSector);
+    homeOffset.subVectors(position, home.scout.position).distanceToSquared(screenCenters[screenSector]) <= SCREEN_GUARD_RADIUS ** 2;
 }
 
 export function fireInterceptorDefenseBeam(interceptor, origin, target, mineDefense = false) {
@@ -293,7 +299,17 @@ function fireBeam(interceptor, direction) {
   interceptor.beam = {
     direction: direction.clone(), from: new Vector3(), to: new Vector3(), hit: false, damageDealt: false, warning: true,
   };
-  setPhase(interceptor, 'beam-aim', LASER_PRE_AIM);
+  setPhase(interceptor, 'beam-aim', interceptor.beamAimTime ?? LASER_PRE_AIM);
+}
+
+export function commitInterceptorOffense(interceptors) {
+  for (const interceptor of interceptors) {
+    if (!interceptor.combatFire) continue;
+    interceptor.combatFire = false;
+    if (!interceptor.beam && !interceptor.defenseAim && interceptor.beamSuppression <= EPSILON && interceptor.beamCooldown <= EPSILON) {
+      fireBeam(interceptor, interceptor.direction);
+    }
+  }
 }
 
 function advanceOffensiveBeam(interceptor) {
@@ -325,61 +341,75 @@ function sectorProjection(offset, index) {
   return offset[axis] * sign;
 }
 
-function inScreenBand(offset) {
-  const radiusSquared = offset.lengthSq();
-  return radiusSquared >= SCREEN_INNER_EDGE ** 2 && radiusSquared <= SCREEN_OUTER_EDGE ** 2;
-}
-
-function inSector(offset, sector) {
-  return sectorProjection(offset, sector) + EPSILON >= Math.max(Math.abs(offset.x), Math.abs(offset.y), Math.abs(offset.z));
-}
-
-function positionInScreen(position, home, sector) {
-  homeOffset.subVectors(position, home.scout.position);
-  return inScreenBand(homeOffset) && inSector(homeOffset, sector);
-}
-
 function confineScreenMovement(interceptor, point) {
-  const { screenShip, screenSector, screenCenter, phase } = interceptor;
+  const { screenShip, screenCenter, phase } = interceptor;
   if (!screenShip || phase === 'launch' || phase === 'deploy') return;
   sectorOffset.copy(point).sub(screenCenter);
-  if (inScreenBand(sectorOffset) && inSector(sectorOffset, screenSector)) return;
-  const { axis, sign } = screenSectors[screenSector];
-  const along = Math.max(20, sectorProjection(sectorOffset, screenSector));
-  sectorOffset[axis] = along * sign;
-  for (const side of OTHER_AXES[axis]) {
-    const limit = along - 8;
-    sectorOffset[side] = Math.max(-limit, Math.min(limit, sectorOffset[side]));
+  if (sectorOffset.lengthSq() > SCREEN_GUARD_RADIUS ** 2) {
+    point.copy(sectorOffset.setLength(SCREEN_GUARD_RADIUS - .01)).add(screenCenter);
   }
-  point.copy(sectorOffset.clampLength(SCREEN_INNER_EDGE + 8, SCREEN_OUTER_EDGE - 8)).add(screenCenter);
 }
 
 function updateScreenEngagement(flight, home, dt, playerTrackable) {
-  const engagement = flight.redScreen ??= { home, sector: -1, lastContact: new Vector3(), contactRemaining: 0 };
+  const engagement = flight.redScreen ??= { home, sectors: [], lastContact: new Vector3(), contactRemaining: 0 };
   if (engagement.home !== home) {
     engagement.home = home;
-    engagement.sector = -1;
+    engagement.sectors.length = 0;
     engagement.contactRemaining = 0;
   }
   engagement.contactRemaining = Math.max(0, engagement.contactRemaining - dt);
   homeOffset.subVectors(flight.position, home.scout.position);
-  if (!playerTrackable || !inScreenBand(homeOffset)) {
-    engagement.sector = -1;
+  const distanceSquared = homeOffset.lengthSq();
+  if (!playerTrackable || distanceSquared < SCREEN_INNER_EDGE ** 2 || distanceSquared > SCREEN_OUTER_EDGE ** 2) {
+    engagement.sectors.length = 0;
     return engagement;
   }
-  let best = 0;
-  for (let sector = 1; sector < screenSectors.length; sector++) {
-    if (sectorProjection(homeOffset, sector) > sectorProjection(homeOffset, best)) best = sector;
+
+  const eligible = new Set();
+  for (const interceptor of flight.interceptors) {
+    if (interceptor.screenShip !== home || interceptor.integrity <= 0 ||
+        interceptor.phase === 'launch' || interceptor.phase === 'deploy') continue;
+    const sector = interceptor.screenSector;
+    if (homeOffset.distanceToSquared(screenCenters[sector]) <= SCREEN_CONTACT_REACH ** 2) eligible.add(sector);
   }
-  if (engagement.sector === -1 ||
-    sectorProjection(homeOffset, best) - sectorProjection(homeOffset, engagement.sector) > SCREEN_HANDOFF_MARGIN) {
-    engagement.sector = best;
-  }
+  // Projecting onto the sector axis ranks the stations by distance. Favor incumbents near a seam.
+  const priority = (sector) => sectorProjection(homeOffset, sector) +
+    (engagement.sectors.includes(sector) ? SCREEN_HANDOFF_MARGIN : 0);
+  engagement.sectors = [...eligible].sort((a, b) => priority(b) - priority(a) || a - b).slice(0, MAX_ENGAGED_RED_SQUADRONS);
   return engagement;
 }
 
+const combatPoint = new Vector3();
+const guardOffset = new Vector3();
+const redGuard = { center: new Vector3(), velocity: null, radius: SCREEN_GUARD_RADIUS };
+
+function moveCarrierCombatPilot(interceptor, flight, scout, center, traceMovement, canPursue, dt, movePilot) {
+  const { screenShip, screenSector } = interceptor;
+  if (screenShip) {
+    redGuard.center.copy(screenShip.scout.previousPosition).add(screenCenters[screenSector]);
+    redGuard.velocity = screenShip.scout.velocity;
+  }
+  const pilot = advanceCarrierCombatPilot(interceptor, flight, scout.velocity, dt, movePilot, screenShip ? redGuard : undefined);
+  combatPoint.copy(pilot.position).sub(scout.position);
+  if (screenShip) confineScreenMovement(interceptor, combatPoint);
+  else {
+    const reach = canPursue ? GUARD_LEASH - 1 : Math.min(GUARD_LEASH - 1, interceptor.position.distanceTo(center));
+    combatPoint.copy(guardOffset.subVectors(combatPoint, center).clampLength(0, reach)).add(center);
+  }
+  if (traceMovement(interceptor.position, combatPoint, interceptor.radius) === null) interceptor.position.copy(combatPoint);
+  combatPoint.copy(interceptor.position).add(scout.position);
+  if (combatPoint.distanceToSquared(pilot.position) > EPSILON) {
+    pilot.position.copy(combatPoint);
+    pilot.velocity.subVectors(pilot.position, pilot.previousPosition).multiplyScalar(1 / dt).clampLength(0, CRUISE_INTERCEPT_SPEED);
+  }
+  interceptor.direction.set(0, 0, -1).applyQuaternion(pilot.orientation);
+  interceptor.combatFire = pilot.input.fire && !interceptor.beam &&
+    pilot.position.distanceToSquared(flight.position) <= INTERCEPTOR_BEAM_RANGE ** 2;
+  return true;
+}
+
 function stepRelativeInterceptor(interceptor, targetPosition, scout, dt, traceSight, traceMovement, center, engage,
-  playerTrackable, smokeBlocksSight, screenEngagement) {
+    playerTrackable, smokeBlocksSight, screenEngagement, flight, movePilot) {
   interceptor.phaseRemaining = Math.max(0, interceptor.phaseRemaining - dt);
   interceptor.contactRemaining = Math.max(0, interceptor.contactRemaining - dt);
   interceptor.beamCooldown = Math.max(0, interceptor.beamCooldown - dt);
@@ -442,7 +472,7 @@ function stepRelativeInterceptor(interceptor, targetPosition, scout, dt, traceSi
     }
   }
 
-  if (interceptor.beam) {
+  if (interceptor.beam && (interceptor.beam.pointDefense || !interceptor.combatPilot?.active)) {
     const { beam } = interceptor;
     turnTowards(interceptor, beam.direction, dt);
     const clear = move(interceptor, 0, dt, traceMovement);
@@ -450,8 +480,9 @@ function stepRelativeInterceptor(interceptor, targetPosition, scout, dt, traceSi
     else if (!beam.pointDefense) advanceOffensiveBeam(interceptor);
     return;
   }
+  if (interceptor.beam) advanceOffensiveBeam(interceptor);
 
-  const clearPath = playerTrackable && (screen ? engage && distance <= SCREEN_TRACK_RANGE : inBeamRange) &&
+  const clearPath = playerTrackable && (screen ? engage : inBeamRange) &&
     !smokeBlocksSight(interceptor.position, targetPosition) && traceSight(interceptor.position, targetPosition, interceptor.radius) === null;
   interceptor.contact = clearPath ? 'own' : null;
   let destination = targetPosition;
@@ -475,30 +506,29 @@ function stepRelativeInterceptor(interceptor, targetPosition, scout, dt, traceSi
     }
   }
 
+  if (!clearPath && interceptor.beam) {
+    turnTowards(interceptor, interceptor.beam.direction, dt);
+    if (!move(interceptor, 0, dt, traceMovement)) resetInterceptorBeam(interceptor);
+    return;
+  }
   if (!interceptor.contact) {
     if (interceptor.phase !== 'patrol') setPhase(interceptor, 'patrol');
     patrol(interceptor, GUARD_PATROL_SPEED, dt, traceMovement, center, traceSight);
     return;
   }
 
-  if (interceptor.phase !== 'chase') setPhase(interceptor, 'chase');
+  if (!interceptor.beam && interceptor.phase !== 'chase') setPhase(interceptor, 'chase');
   if (clearPath && distance < BREAK_OFF_RANGE) {
     clearanceDirection.subVectors(interceptor.position, targetPosition).normalize();
     turnTowards(interceptor, clearanceDirection, dt);
     if (interceptor.direction.dot(clearanceDirection) > .5) move(interceptor, CHASE_SPEED, dt, traceMovement);
     return;
   }
+  if (clearPath) return moveCarrierCombatPilot(interceptor, flight, scout, center, traceMovement, canPursue, dt, movePilot);
   const waypoint = visible ? destination : bypassHull(interceptor, destination, traceSight);
   if (!waypoint) return;
   face(interceptor, waypoint, dt);
-  if (clearPath && inBeamRange && interceptor.beamSuppression <= EPSILON &&
-    interceptor.beamCooldown <= EPSILON && desiredDirection.dot(interceptor.direction) >= .55) {
-    fireBeam(interceptor, desiredDirection);
-    return;
-  }
-  if (!canPursue || (clearPath && distance <= FIRING_DISTANCE)) return;
-  const approach = clearPath ? Math.min(1, (distance - FIRING_DISTANCE) / 1000) : 0;
-  move(interceptor, CHASE_SPEED + (CRUISE_INTERCEPT_SPEED - CHASE_SPEED) * approach, dt, traceMovement);
+  if (canPursue) move(interceptor, CHASE_SPEED, dt, traceMovement);
 }
 
 const duelUp = new Vector3(.15, 1, .26).normalize();
@@ -506,11 +536,19 @@ const duelHeading = new Vector3();
 const duelSide = new Vector3();
 const duelDrift = new Vector3();
 const duelPath = new Vector3();
+const duelAim = new Vector3();
 
-export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadius, dt) {
+function dogfightBeamAim(opponent, targetPosition) {
+  // The emitter moves during pre-aim, so lead by relative velocity.
+  return duelAim.subVectors(opponent.targetVelocity, opponent.velocity).multiplyScalar((opponent.beamAimTime ?? LASER_PRE_AIM) + .035)
+    .add(targetPosition).sub(opponent.position);
+}
+
+export function advanceDogfightFighter(opponent, targetPosition, debris, arenaRadius, dt, random, canFire) {
   const { position, previousPosition, direction, previousDirection, velocity } = opponent;
   const { beamRange, beamRadius, beamMuzzle, maxSpeed } = INTERCEPTOR_STATS;
   opponent.beamCooldown = Math.max(0, opponent.beamCooldown - dt);
+  opponent.attackIn -= dt;
   if (opponent.beam) {
     opponent.phaseRemaining -= dt;
     advanceOffensiveBeam(opponent);
@@ -518,13 +556,13 @@ export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadiu
 
   previousPosition.copy(position);
   previousDirection.copy(direction);
-  const covered = traceDebris(debris, position, playerPosition, beamRadius, dt);
+  const covered = traceDebris(debris, position, targetPosition, beamRadius, dt);
   opponent.contact = covered ? 'search' : 'own';
   // Keep the last visible position while a wreck blocks tracking.
   opponent.trackIn -= dt;
   if (covered) opponent.trackIn = 0;
   else if (opponent.trackIn <= EPSILON) {
-    opponent.trackedPosition.copy(playerPosition);
+    opponent.trackedPosition.copy(targetPosition);
     opponent.trackIn += DUEL_TRACK_INTERVAL;
   }
   duelHeading.subVectors(opponent.trackedPosition, position);
@@ -544,11 +582,14 @@ export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadiu
     const passSide = Math.abs(side) > 8 ? Math.sign(side) : opponent.strafeSide;
     desiredDirection.copy(piece.position).addScaledVector(duelSide, passSide * (piece.radius + 140)).sub(position).normalize();
   }
+  const avoiding = opponent.avoidance.lengthSq() > EPSILON;
+  if (avoiding) desiredDirection.addScaledVector(opponent.avoidance, 1.3).normalize();
+  else if (!obstruction && !covered && opponent.beamCooldown < .38) desiredDirection.copy(dogfightBeamAim(opponent, targetPosition)).normalize();
   if (!opponent.beam) turnTowards(opponent, desiredDirection, dt);
   opponent.rcsTurn.subVectors(direction, previousDirection).multiplyScalar(1 / (TURN_RATE * dt));
 
-  const forwardSpeed = obstruction ? (hazard && hazard.fraction < .25 ? 0 : 200)
-    : Math.max(-CHASE_SPEED, Math.min(maxSpeed, (distance - (covered ? 100 : 1050)) * .65));
+  const forwardSpeed = avoiding ? 0 : obstruction ? (hazard && hazard.fraction < .25 ? 0 : 200)
+    : Math.max(-CHASE_SPEED, Math.min(maxSpeed, (distance - (covered ? 100 : opponent.preferredRange)) * .65));
   const forwardChange = forwardSpeed - velocity.dot(direction);
   const axialAcceleration = forwardChange < 0 ? 80 : maxSpeed / 2;
   velocity.addScaledVector(direction, Math.max(-axialAcceleration * dt, Math.min(axialAcceleration * dt, forwardChange)));
@@ -556,6 +597,11 @@ export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadiu
   duelDrift.copy(direction).multiplyScalar(velocity.dot(direction)).addScaledVector(duelSide, strafeSpeed * opponent.strafeSide)
     .sub(velocity).clampLength(0, 38 * dt);
   velocity.add(duelDrift).clampLength(0, maxSpeed);
+  if (avoiding) {
+    velocity.clampLength(0, Math.max(0, speed - 150 * dt));
+    velocity.addScaledVector(opponent.avoidance, 52 * dt);
+    duelDrift.addScaledVector(opponent.avoidance, 52 * dt);
+  }
   opponent.rcsTurn.addScaledVector(duelDrift, .7 / (38 * dt)).clampLength(0, 1);
   opponent.rcsBrake = forwardChange < 0 ? Math.min(1, -forwardChange / 80) : 0;
   opponent.driveSpeed = forwardChange > 0 ? velocity.length() : 0;
@@ -564,12 +610,13 @@ export function advanceDuelOpponent(opponent, playerPosition, debris, arenaRadiu
     velocity.projectOnPlane(duelHeading.copy(position).normalize());
   }
 
-  if (covered || opponent.beam || opponent.beamCooldown > EPSILON) return;
-  duelHeading.subVectors(opponent.trackedPosition, position);
-  const forward = duelHeading.dot(direction);
-  const offAxis = duelHeading.lengthSq() - forward ** 2;
-  if (forward > beamMuzzle && forward <= beamRange + beamMuzzle && offAxis <= (opponent.radius + beamRadius) ** 2) {
+  if (covered || avoiding || opponent.beam || opponent.beamCooldown > EPSILON || opponent.attackIn > 0) return;
+  const aim = dogfightBeamAim(opponent, targetPosition);
+  const forward = aim.dot(direction);
+  const offAxis = aim.lengthSq() - forward ** 2;
+  if (forward > beamMuzzle && forward <= beamRange + beamMuzzle && offAxis <= ((opponent.radius + beamRadius) * .72) ** 2 && canFire(opponent)) {
     fireBeam(opponent, direction);
+    opponent.attackIn = (opponent.beamAimTime ?? LASER_PRE_AIM) + BEAM_FIRE_TIME + BEAM_COOLDOWN + .2 + 1.4 * random();
     opponent.strafeSide *= -1;
   }
 }
@@ -592,7 +639,7 @@ function nearestActiveWarship(warships, position) {
   return home;
 }
 
-export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
+export function advanceInterceptors(flight, dt, traceHull, traceHullMotion, movePilot) {
   const { scout, ship, interceptors, bayShutter, debris, warships } = flight;
   if (!interceptors.length) return;
   const carrierAlive = isActiveWarship(warships[0]);
@@ -613,6 +660,11 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
         : traceHull(worldFrom, worldTo, padding, pose.position, pose.orientation, escort.ship, escort.bayShutter?.closed);
       if (hit !== null) first = Math.min(first, hit);
     }
+    if (duration && flight.capital) {
+      const hit = traceHullMotion(escortFrom.copy(worldFrom).sub(flight.previousPosition), escortTo.copy(worldTo).sub(flight.position),
+        padding, flight.previousOrientation, flight.orientation, flight.capital.ship);
+      if (hit !== null) first = Math.min(first, hit);
+    }
     return Number.isFinite(first) ? first : null;
   };
   const traceSight = (from, to, padding) =>
@@ -627,6 +679,9 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
   const screenHome = previousScreenHome && (isActiveWarship(previousScreenHome) ? previousScreenHome
     : nearestActiveWarship(warships, previousScreenHome.scout.position));
   for (const interceptor of interceptors) {
+    interceptor.previousPosition.copy(interceptor.position);
+    interceptor.previousDirection.copy(interceptor.direction);
+    interceptor.combatFire = false;
     const home = interceptor.guardShip ?? interceptor.screenShip;
     if (!home || isActiveWarship(home)) continue;
     const nextHome = interceptor.screenShip ? screenHome : nearestActiveWarship(warships, interceptor.position);
@@ -636,30 +691,30 @@ export function advanceInterceptors(flight, dt, traceHull, traceHullMotion) {
     interceptor.contact = null;
     interceptor.contactRemaining = 0;
     interceptor.departure = null;
+    if (interceptor.combatPilot) interceptor.combatPilot.active = false;
     resetInterceptorBeam(interceptor);
     setPhase(interceptor, interceptor.screenShip ? 'deploy' : 'patrol');
   }
   const playerTrackable = flight.torpedoSignature !== 'silent' ||
     warships.some((warship) => isActiveWarship(warship) && warship.scout.detectedPlayer);
   const engagement = screenHome ? updateScreenEngagement(flight, screenHome, dt, playerTrackable) : null;
-  if (!engagement && flight.redScreen) flight.redScreen.sector = -1;
+  if (!engagement && flight.redScreen) flight.redScreen.sectors.length = 0;
   for (const interceptor of interceptors) {
     const { guardShip, screenShip, screenSlot } = interceptor;
     const home = guardShip ?? screenShip;
     if (!home || !isActiveWarship(home)) continue;
     patrolCenter.subVectors(home.scout.position, scout.position);
     if (screenShip) {
-      interceptor.screenCenter.copy(patrolCenter);
+      interceptor.screenCenter.copy(patrolCenter).add(screenCenters[interceptor.screenSector]);
       patrolCenter.add(screenStations[screenSlot]);
     }
-    const engage = !screenShip || (screenShip === screenHome && interceptor.screenSector === engagement.sector);
+    const engage = !screenShip || (screenShip === screenHome && engagement.sectors.includes(interceptor.screenSector));
     // Patrols follow the warship's translation while its hull rotates within that frame.
-    interceptor.previousPosition.copy(interceptor.position);
-    interceptor.previousDirection.copy(interceptor.direction);
     interceptor.position.sub(frameStart);
     movementStart.copy(interceptor.position);
-    stepRelativeInterceptor(interceptor, relativeTargetPosition, scout, dt, traceSight, traceMovement,
-      patrolCenter, engage, playerTrackable, smokeBlocksSight, screenShip && engage ? engagement : null);
+    const learned = stepRelativeInterceptor(interceptor, relativeTargetPosition, scout, dt, traceSight, traceMovement,
+      patrolCenter, engage, playerTrackable, smokeBlocksSight, screenShip && engage ? engagement : null, flight, movePilot);
+    if (!learned && interceptor.combatPilot) interceptor.combatPilot.active = false;
     if (dt > 0) {
       const speed = interceptor.position.distanceTo(movementStart) / dt;
       const braking = (interceptor.driveSpeed - speed) / (dt * 175);

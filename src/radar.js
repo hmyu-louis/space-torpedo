@@ -4,6 +4,7 @@ const RANGES = [400, 800, 1600, 3200, 6400, 12800, 16000];
 const SCOUT = '#8ee7f8';
 const INTERCEPTOR = '#ff9085';
 const GUARD = '#629eff';
+const ALLY = '#75ffa9';
 const MINE = '#d9ef83';
 
 export function createRadar(canvas) {
@@ -233,7 +234,7 @@ export function createRadar(canvas) {
     }
     for (const contact of interceptors) {
       interceptor.copy(contact.position).sub(contacts.position).applyQuaternion(bodyRotation);
-      drawContact(interceptor, contact.velocity, contact.guard ? GUARD : INTERCEPTOR, true, range, contact.obscured);
+      drawContact(interceptor, contact.velocity, contact.ally ? ALLY : contact.guard ? GUARD : INTERCEPTOR, true, range, contact.obscured);
     }
   }
 

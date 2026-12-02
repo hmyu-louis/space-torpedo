@@ -69,11 +69,11 @@ function rateCorrection(error, dt, limit, massResponse, response) {
 }
 
 export function resolveRcs(levels, angularVelocity, input, dt, linearAcceleration, angularAcceleration,
-    mass = REFERENCE_MASS, handling, brakeAcceleration) {
+    mass = REFERENCE_MASS, handling, accelerationOverride) {
   // A jet's force and lever arm stay fixed as fuel mass and inertia decrease.
   const massResponse = REFERENCE_MASS * (handling?.rcsThrustScale ?? 1) / mass;
-  if (brakeAcceleration) {
-    forceDemand.copy(brakeAcceleration).divideScalar(massResponse);
+  if (accelerationOverride) {
+    forceDemand.copy(accelerationOverride).divideScalar(massResponse);
     // Scale the whole command to preserve its direction when an axis saturates.
     forceDemand.divideScalar(Math.max(1, Math.abs(forceDemand.x) / SIDE_ACCELERATION,
       Math.abs(forceDemand.y) / SIDE_ACCELERATION, Math.abs(forceDemand.z) / AXIAL_ACCELERATION));

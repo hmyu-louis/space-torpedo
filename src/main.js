@@ -1,11 +1,13 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { MAX_AMBIENT_DRIFT_SPEED, traceDebris } from './debris.js';
+import { cycleDogfightFighter, dogfightIsWatching, dogfightSize } from './dogfight.js';
+import { MAX_DOGFIGHT_REPLAY_BYTES, advanceDogfightReplay, readDogfightReplay, startDogfightReplay } from './dogfight-replay.js';
 import { DOGFIGHT, EMI_DURATION, FIXED_STEP, MISSIONS, SCOUT, abandonFlight, ambushRecordCraft, blastDistance, blastHullDamage,
   createAmbushRun, createFlight, createSchoolFlight, emiDistance, getTorpedoConfiguration, launchAmbushTorpedo, stepFlight, traceHull } from './flight.js';
 import { FLIGHT_SCHOOL, PRACTICE_DRONE_HITS, SCHOOL_DRILL_COUNT, SCHOOL_TARGETS, advanceSchoolDrill, createSchoolDrill,
   practiceDroneLead, schoolAdvice, schoolProgress } from './flight-school.js';
 import { closingSpeed, interceptTime } from './guidance.js';
-import { DUEL_OPPONENT_NAME, INTERCEPTOR_STATS, interceptorName, vacantScreenSlot } from './interceptor.js';
+import { INTERCEPTOR_STATS, interceptorName, vacantScreenSlot } from './interceptor.js';
 import { LASER_PRE_AIM } from './laser.js';
 import { MINES_PER_FIELD, MINE_ARM_TIME, MINE_LIFETIME, MINE_LIMIT } from './mines.js';
 import { createRadar } from './radar.js';
@@ -19,6 +21,8 @@ const canvas = byId('scene-canvas');
 const screens = Object.fromEntries(['garage', 'flight', 'pause', 'debrief'].map((name) => [name, byId(name)]));
 const storageKey = 'space-torpedo.prototype.v1';
 const firstMission = 'listening-post';
+const REPLAY_CAMERA_VIEWS = ['chase', 'nose', 'wide-chase'];
+const CAMERA_LABELS = { chase: 'Chase', nose: 'Nose', 'wide-chase': 'Wide Chase', bridge: 'Bridge' };
 const flightKeys = new Set([
   'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'ShiftLeft', 'ShiftRight', 'KeyR', 'KeyB',
@@ -79,9 +83,12 @@ const preferences = {
   mission: Object.hasOwn(MISSIONS, savedMission) ? savedMission : (saved.schoolCompleted ? firstMission : FLIGHT_SCHOOL.id),
   schoolCompleted: saved.schoolCompleted === true,
   configuration: getTorpedoConfiguration(configuration).id,
+  dogfightSize: dogfightSize(saved.dogfightSize),
+  dogfightMode: saved.dogfightMode === 'spectator' ? 'spectator' : 'pilot',
   view: saved.view === 'nose' ? 'nose' : 'chase',
   inputStyle: saved.inputStyle === 'mouse' ? 'mouse' : 'keyboard',
   invertY: saved.invertY === true,
+  collisionAssist: saved.collisionAssist !== false,
   reducedMotion: typeof saved.reducedMotion === 'boolean'
     ? saved.reducedMotion
     : matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -158,6 +165,10 @@ function axisSpeed(value, positive, negative) {
 function attitudeAngle(value, positive, negative) {
   const degrees = Math.round(value * 180 / Math.PI);
   return degrees === 0 ? '0°' : `${Math.abs(degrees)}° ${degrees > 0 ? positive : negative}`;
+}
+
+function dogfightScore({ green, red, teamSize }) {
+  return `Green ${green.length}/${teamSize} · Red ${red.length}/${teamSize}`;
 }
 
 const previewAngles = {
@@ -287,6 +298,8 @@ function startGame(scene) {
   let mouseY = 0;
   let playerShipView = 'bridge';
   let schoolView = 'chase';
+  let replayView = 'chase';
+  let playback;
   let secondaryPressed = false;
   let bowPressed = false;
   let lastFrame;
@@ -359,6 +372,8 @@ function startGame(scene) {
     weaponKey: byId('flight-weapon-key'),
     playerBow: byId('flight-player-bow'),
     playerShield: byId('flight-player-shield'),
+    collisionAssist: byId('collision-assist-toggle'),
+    collisionAssistStatus: byId('collision-assist-status'),
     bridgeDeck: byId('bridge-deck'),
     bridgeDeckLabel: byId('bridge-deck-label'),
     heavyReticle: byId('flight-heavy-reticle'),
@@ -399,7 +414,8 @@ function startGame(scene) {
   }
 
   function buildFleetPreview(mission, run) {
-    if (previewMission === mission && previewRun === run) return;
+    if (previewMission === mission && previewRun === run &&
+      (mission !== DOGFIGHT || previewFleet.length === preferences.dogfightSize * 2)) return;
     previewMission = mission;
     previewRun = run;
     previewMode = 'fleet';
@@ -409,7 +425,10 @@ function startGame(scene) {
         ship: warship.ship, name: warship.name, warship, status: warship.defeated ? 'Sunk' : warship.escaped ? 'Escaped' : '',
       }));
     } else if (mission === DOGFIGHT) {
-      previewFleet = [{ name: DUEL_OPPONENT_NAME, red: true, offset: [0, 0, 0] }];
+      const size = preferences.dogfightSize;
+      previewFleet = ['green', 'red'].flatMap((team) => Array.from({ length: size }, (_, slot) => ({
+        team, slot, name: interceptorName({ team, slot }), offset: [(slot - (size - 1) / 2) * 26, 0, team === 'green' ? 48 : -48],
+      })));
     } else {
       const targets = mission === FLIGHT_SCHOOL ? SCHOOL_TARGETS : mission.formation ?? [{ ship: mission.ship ?? SCOUT, offset: [0, 0, 0] }];
       previewFleet = targets.map(({ ship, name = ship.name, offset }) => ({ ship, name, offset }));
@@ -420,7 +439,8 @@ function startGame(scene) {
       const name = target.ship?.name ?? target.name;
       classes.set(name, (classes.get(name) ?? 0) + 1);
     }
-    fleetSummary = Array.from(classes, ([name, count]) => `${count} ${name}${count === 1 ? '' : 's'}`).join(' · ');
+    fleetSummary = mission === DOGFIGHT ? `${preferences.dogfightSize} Green vs ${preferences.dogfightSize} Red`
+      : Array.from(classes, ([name, count]) => `${count} ${name}${count === 1 ? '' : 's'}`).join(' · ');
     const active = previewFleet.filter((target) => !target.status).length;
     if (active < previewFleet.length) fleetSummary += ` · ${active} active`;
 
@@ -450,14 +470,14 @@ function startGame(scene) {
     byId('fleet-roster').hidden = !fleet;
     byId('show-fleet').hidden = !focus;
     for (const [index, button] of fleetButtons.entries()) button.setAttribute('aria-pressed', String(index === inspectedShip));
-    const overview = previewMission === FLIGHT_SCHOOL ? 'Training targets' : previewMission === DOGFIGHT ? 'Opponent' : 'Formation';
+    const overview = previewMission === FLIGHT_SCHOOL ? 'Training targets' : previewMission === DOGFIGHT ? 'Interceptor wings' : 'Formation';
     setText(byId('preview-title'), focus?.name ?? (fleet ? overview : previewConfiguration.label));
     const stats = focus?.warship ? `${Math.floor(focus.warship.scoutDamage)}% hull damage` : '';
     const description = focus ? [focus.status, stats].filter(Boolean).join(' · ') : fleet ? fleetSummary : '';
     setText(byId('preview-summary'), description);
     byId('preview-summary').hidden = !description;
     preview.element.setAttribute('aria-label', focus ? `Inspect ${focus.name}` : fleet ? 'Rotate the fleet' : `Rotate ${previewConfiguration.label}`);
-    const hint = fleet && !focus ? 'Select a ship to inspect it. ' : '';
+    const hint = fleet && !focus ? `Select ${previewMission === DOGFIGHT ? 'an interceptor' : 'a ship'} to inspect it. ` : '';
     setText(byId('preview-controls'), `${hint}Drag or use arrow keys to rotate. Scroll or use + and − to zoom.`);
   }
 
@@ -473,6 +493,7 @@ function startGame(scene) {
     const mission = MISSIONS[preferences.mission];
     const school = mission === FLIGHT_SCHOOL;
     const duel = mission === DOGFIGHT;
+    const watching = duel && preferences.dogfightMode === 'spectator';
     const ship = mission.ship ?? SCOUT;
     const ongoing = hasNextLaunch();
     const leadActive = ongoing ? ambushRun.flight.warships.find(isActiveWarship) : null;
@@ -494,24 +515,28 @@ function startGame(scene) {
     const craftName = isGunner && !isInterceptor ? 'torpedo' : craft;
     buildFleetPreview(mission, ongoing ? ambushRun.flight : null);
     syncPreview();
+    setText(byId('preview-craft-tab'), watching ? 'Interceptor' : 'Your Craft');
+    byId('pilot-control-guide').hidden = watching;
+    byId('spectator-control-guide').hidden = !watching;
     byId('radar-ship-name').hidden = duel;
     byId('radar-interceptor-name').hidden = !duel && !ship.interceptorLaunch;
-    setText(byId('radar-interceptor-name'), duel ? DUEL_OPPONENT_NAME : 'Red screen');
+    setText(byId('radar-interceptor-name'), duel ? 'Red wing' : 'Red screen');
     byId('radar-guard-name').hidden = !ship.interceptorLaunch;
+    byId('radar-ally-name').hidden = !duel || preferences.dogfightSize < 2;
     const radarLabel = mission.formationLabel ?? ship.name;
     setText(byId('radar-ship-name'), radarLabel);
-    byId('flight-radar').setAttribute('aria-label', duel ? 'Red Interceptor radar' : `${radarLabel}${ship.interceptorLaunch ? ' and interceptors' : ''} radar`);
+    byId('flight-radar').setAttribute('aria-label', duel ? 'Green and Red interceptor radar' : `${radarLabel}${ship.interceptorLaunch ? ' and interceptors' : ''} radar`);
     screens.garage.dataset.craft = craft;
     setText(byId('mission-title'), mission.title);
     setText(byId('mission-tag'), mission.tag);
     const shieldPlan = 'Overload the shield, use EMI, or strike while the ship is firing.';
-    const escapeObjective = school ? 'Complete five flight and gunnery drills.' : duel ? 'Defeat the Red Interceptor.'
+    const escapeObjective = school ? 'Complete five flight and gunnery drills.' : duel ? (watching ? 'Watch the fight from the Green wing.' : 'Eliminate the Red wing.')
       : mission.formation ? 'Intercept the fleet before it completes the crossing.'
       : `Intercept the ${ship.name} before it completes the crossing.`;
     const briefing = mission.briefing ?? shieldPlan;
     setText(byId('mission-objective'), escapeObjective);
     setText(byId('mission-briefing-copy'), briefing);
-    setText(byId('flight-mission-title'), mission.title);
+    setText(byId('flight-mission-title'), duel ? `${mission.title} · ${preferences.dogfightSize} vs ${preferences.dogfightSize}` : mission.title);
     setText(byId('flight-mission-objective'), escapeObjective);
     setText(byId('pause-mission-title'), mission.title);
     setText(byId('debrief-mission-title'), `${mission.title} debrief`);
@@ -524,8 +549,11 @@ function startGame(scene) {
     });
     garageRecord.hidden = !recordLines.length;
     setText(garageRecord, recordLines.join('\n'));
-    setText(byId('launch-label'), school ? 'Start Flight School' : duel ? 'Launch Dogfight' : isBattleship ? 'Deploy battleship'
+    setText(byId('launch-label'), school ? 'Start Flight School' : duel ? (watching ? 'Watch Dogfight' : 'Launch Dogfight') : isBattleship ? 'Deploy battleship'
       : ongoing ? `Launch next ${craftName}` : `Launch ${craftName}`);
+    byId('dogfight-setup').hidden = !duel;
+    byId('open-dogfight-replay').hidden = !duel;
+    byId('dogfight-replay-error').hidden = true;
     byId('craft-configurations').hidden = school || duel;
     byId('skip-school').hidden = !school;
     const progress = byId('garage-ambush-progress');
@@ -589,8 +617,20 @@ function startGame(scene) {
     if (phase === 'flight' && mouseStatus === 'pending') mouseStatus = 'unavailable';
   }
 
+  function watchingFlight() {
+    return Boolean(playback) || dogfightIsWatching(flight);
+  }
+
+  function replayMouseLook() {
+    return Boolean(playback) && replayView === 'wide-chase';
+  }
+
+  function canCaptureMouse() {
+    return replayMouseLook() || (!watchingFlight() && (flight?.capital || preferences.inputStyle === 'mouse'));
+  }
+
   function captureMouse() {
-    if (!flight?.capital && preferences.inputStyle !== 'mouse') return;
+    if (!canCaptureMouse() || mouseStatus === 'pending') return;
     if (document.pointerLockElement === canvas) {
       mouseStatus = 'locked';
       return;
@@ -608,14 +648,49 @@ function startGame(scene) {
     }
   }
 
+  function createDogfightMatch() {
+    return createFlight('interceptor', DOGFIGHT.id, null, 0, {
+      teamSize: preferences.dogfightSize, spectator: preferences.dogfightMode === 'spectator',
+    });
+  }
+
+  function playReplay(record) {
+    playback = startDogfightReplay(record);
+    replayView = 'chase';
+    startFlight(playback.flight);
+  }
+
+  async function openReplay(file) {
+    if (!file) return;
+    const button = byId('open-dogfight-replay');
+    const errorMessage = byId('dogfight-replay-error');
+    button.disabled = true;
+    errorMessage.hidden = true;
+    try {
+      if (file.size > MAX_DOGFIGHT_REPLAY_BYTES) {
+        throw new Error(`Select a Dogfight replay JSON file up to ${MAX_DOGFIGHT_REPLAY_BYTES / 1024 ** 2} MB.`);
+      }
+      const record = readDogfightReplay(await file.text());
+      if (phase === 'garage' && preferences.mission === DOGFIGHT.id) playReplay(record);
+    } catch (error) {
+      if (phase === 'garage' && preferences.mission === DOGFIGHT.id) {
+        setText(errorMessage, error.message);
+        errorMessage.hidden = false;
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function launch() {
+    playback = null;
     if (preferences.mission === FLIGHT_SCHOOL.id) {
       schoolView = 'chase';
       startFlight(createSchoolFlight());
       return;
     }
     if (preferences.mission === DOGFIGHT.id) {
-      startFlight(createFlight('interceptor', DOGFIGHT.id));
+      startFlight(createDogfightMatch());
       return;
     }
     if (!ambushRun) ambushRun = createAmbushRun(preferences.mission);
@@ -633,14 +708,21 @@ function startGame(scene) {
     if (!keepZoom) zoomed = false;
     playerShipView = 'bridge';
     flight = next;
-    const duel = Boolean(flight.duelOpponent);
+    const duel = Boolean(flight.dogfight);
+    hud.collisionAssist.hidden = !flight.collisionAvoidance || watchingFlight();
+    if (flight.collisionAvoidance && !playback) {
+      flight.collisionAvoidance.enabled = preferences.collisionAssist;
+      updateCollisionAssistHud();
+    }
     screens.flight.dataset.craft = flight.craftType;
     screens.flight.dataset.weapon = flight.weapon?.profile.id ?? flight.warhead.id;
     setText(hud.weaponName, flight.weapon?.profile.label ?? flight.warhead.label);
     setText(hud.weaponKey, flight.capital ? 'F' : 'Space');
+    hud.weaponKey.hidden = watchingFlight();
+    byId('dogfight-follow').hidden = true;
     hud.playerBow.hidden = hud.playerShield.hidden = hud.bridgeDeck.hidden = hud.heavyReticle.hidden = !flight.capital;
     hud.doubleBoost.hidden = !flight.profile.doubleBoostDuration;
-    scene.resetFlight();
+    scene.resetFlight(flight.dogfight?.followed.orientation);
     for (const marker of [noseMarker, driftMarker, brakeMarker, schoolMarker, schoolLeadMarker]) marker.hidden = true;
     for (const { marker } of interceptorMarkers.values()) marker.remove();
     interceptorMarkers.clear();
@@ -657,17 +739,34 @@ function startGame(scene) {
     hud.latch.hidden = true;
     hud.signature.hidden = Boolean(flight.school || flight.capital || flight.profile.interceptor);
     setText(byId('flight-nav-label'), flight.school ? 'Training range' : duel ? 'Target range' : 'Ambush');
-    setText(byId('pause-refit'), flight.school ? 'Restart current drill' : duel ? 'Restart duel' : 'End this launch');
+    setText(byId('pause-refit'), flight.school ? 'Restart current drill' : duel ? 'Restart match' : 'End this launch');
     byId('pause-skip-school').hidden = !flight.school;
     byId('pause-garage').hidden = byId('debrief-garage').hidden = !duel;
     if (flight.school) {
       updateSchoolObjective();
-    } else if (!duel) trackWarship(flight.warships.find(isActiveWarship));
+    } else if (duel) {
+      if (playback) {
+        const teamSize = flight.dogfight.teamSize;
+        setText(byId('flight-mission-title'), playback.record.redControls || playback.record.teamControls ? `Self-play replay · ${teamSize} vs ${teamSize}`
+          : playback.record.drill ? 'Beam-evasion drill replay' : 'Dogfight replay · 1 vs 1');
+        const slowed = playback.record.drill || playback.record.evasion;
+        const { candidateSide } = playback.record;
+        const pilots = candidateSide === 'green' ? ' · Trained Green vs frozen Red'
+          : candidateSide === 'red' ? ' · Trained Red vs frozen Green' : '';
+        setText(byId('flight-mission-objective'), `Seed ${playback.record.seed}${pilots}${slowed ? ' · Half-speed playback' : ''}`);
+        setText(byId('pause-mission-title'), 'Dogfight replay');
+        setText(byId('pause-refit'), 'Restart replay');
+        setText(byId('debrief-mission-title'), 'Dogfight replay');
+      } else {
+        setText(byId('flight-mission-objective'), flight.dogfight.spectator ? 'Watch the fight from the Green wing.' : 'Eliminate the Red wing.');
+      }
+    } else trackWarship(flight.warships.find(isActiveWarship));
     if (flight.school || duel) {
       for (const status of [hud.shield, hud.smoke, hud.mines, hud.radarMines, hud.systemsSuppressed, hud.guardsSuppressed, hud.bay, hud.bowBeam]) status.hidden = true;
     }
     changeScreen('flight', canvas);
     updateCameraLabel();
+    if (duel) updateDogfightFollow();
     captureMouse();
   }
 
@@ -698,6 +797,7 @@ function startGame(scene) {
   }
 
   function refit() {
+    playback = null;
     if (!hasNextLaunch()) ambushRun = null;
     previewMode = 'fleet';
     inspectedShip = null;
@@ -715,7 +815,8 @@ function startGame(scene) {
   }
 
   function retry() {
-    if (flight.duelOpponent) launch();
+    if (playback) playReplay(playback.record);
+    else if (flight.dogfight) launch();
     else if (!flight.school) refit();
     else if (flight.result.success && flight.school.index === SCHOOL_DRILL_COUNT - 1) leaveSchool();
     else endLaunch();
@@ -731,12 +832,16 @@ function startGame(scene) {
   }
 
   function endLaunch() {
+    if (playback) {
+      playReplay(playback.record);
+      return;
+    }
     if (flight.school) {
       startFlight(createSchoolFlight(flight.school.index), true);
       return;
     }
-    if (flight.duelOpponent) {
-      startFlight(createFlight('interceptor', DOGFIGHT.id), true);
+    if (flight.dogfight) {
+      startFlight(createDogfightMatch(), true);
       return;
     }
     abandonFlight(flight);
@@ -744,31 +849,41 @@ function startGame(scene) {
   }
 
   function flightView() {
+    if (playback) return replayView;
     return flight.capital ? playerShipView : flight.school ? schoolView : preferences.view;
+  }
+
+  function nextCameraView(mode) {
+    if (playback) return REPLAY_CAMERA_VIEWS[(REPLAY_CAMERA_VIEWS.indexOf(mode) + 1) % REPLAY_CAMERA_VIEWS.length];
+    return mode === 'chase' ? (flight.capital ? 'bridge' : 'nose') : 'chase';
   }
 
   function updateCameraLabel() {
     const mode = flightView();
     screens.flight.dataset.view = mode;
     const lower = flight.capital?.sight.lower;
-    const view = mode === 'bridge' ? (lower ? 'Lower bridge' : 'Upper bridge') : mode === 'nose' ? 'Nose' : 'Chase';
+    const view = mode === 'bridge' ? (lower ? 'Lower bridge' : 'Upper bridge') : CAMERA_LABELS[mode];
     setText(hud.camera, zoomed ? `${view} · 2×` : view);
     if (flight.capital) {
       setText(hud.bridgeDeckLabel, lower ? 'Lower guns' : 'Upper guns');
       hud.bridgeDeck.setAttribute('aria-label', lower ? 'Switch to upper bridge' : 'Switch to lower bridge');
     }
-    byId('camera-toggle').setAttribute('aria-label', mode === 'chase'
-      ? (flight.capital ? 'Switch to bridge view' : 'Switch to nose view') : 'Switch to chase view');
+    byId('camera-toggle').setAttribute('aria-label', `Switch to ${CAMERA_LABELS[nextCameraView(mode)].toLowerCase()} view`);
   }
 
   function switchCamera() {
     if (phase !== 'flight') return;
-    if (flight.capital) {
-      playerShipView = playerShipView === 'bridge' ? 'chase' : 'bridge';
+    const next = nextCameraView(flightView());
+    if (playback) {
+      replayView = next;
+      if (replayMouseLook()) captureMouse();
+      else releaseMouse();
+    } else if (flight.capital) {
+      playerShipView = next;
     } else if (flight.school) {
-      schoolView = schoolView === 'chase' ? 'nose' : 'chase';
+      schoolView = next;
     } else {
-      preferences.view = preferences.view === 'chase' ? 'nose' : 'chase';
+      preferences.view = next;
       savePreferences();
     }
     updateCameraLabel();
@@ -826,8 +941,8 @@ function startGame(scene) {
       finishSchool(time);
       return;
     }
-    if (flight.duelOpponent) {
-      finishDuel(time);
+    if (flight.dogfight) {
+      finishDogfight(time);
       return;
     }
     byId('result-metrics').hidden = false;
@@ -962,21 +1077,19 @@ function startGame(scene) {
     clearInput();
   }
 
-  function finishDuel(time) {
-    const { result, duelOpponent } = flight;
-    const collision = result.kind === 'interceptor-collision';
-    const outcome = result.success ? 'You win' : result.kind === 'duel-draw' || collision ? 'Draw' : 'You lose';
-    const reason = result.kind === 'duel-wreck' ? 'The Red Interceptor crashed into wreckage.'
-      : result.success ? 'You destroyed the Red Interceptor.'
-      : collision ? 'Both fighters were destroyed in the collision.'
-      : result.kind === 'duel-draw' ? 'Both fighters landed a final hit at the same time.'
-      : result.kind === 'boundary' ? 'Your interceptor left the arena.'
-      : result.kind === 'debris' ? 'Your interceptor crashed into wreckage.'
-      : 'The Red Interceptor shot you down.';
+  function finishDogfight(time) {
+    const { result, dogfight } = flight;
+    const outcome = playback?.status === 'mismatch' ? 'Replay differs from recording' : !result ? 'Replay ended at time limit'
+      : result.winner === 'green' ? 'Green wins' : result.winner === 'red' ? 'Red wins' : 'Draw';
     setText(byId('result-title'), outcome);
-    setText(byId('result-copy'), `${reason} ${flight.time.toFixed(1)} s · Green hull ${flight.integrity}/${flight.maxIntegrity} · Red hull ${duelOpponent.integrity}/${INTERCEPTOR_STATS.integrity}`);
+    const summary = `${flight.time.toFixed(playback ? 2 : 1)} s · ${dogfightScore(dogfight)}`;
+    const evasion = playback?.record.evasion;
+    const maneuver = evasion ? ` · Dodge ${(evasion.thrustTick * FIXED_STEP).toFixed(2)} s · Return hit ${(evasion.counterHitTick * FIXED_STEP).toFixed(2)} s` : '';
+    setText(byId('result-copy'), playback?.status === 'mismatch'
+      ? `Seed ${playback.record.seed} produced a different result or duration. Try a replay generated with this game build.`
+      : playback ? `Seed ${playback.record.seed} · ${summary}${maneuver}` : summary);
     for (const id of ['result-metrics', 'result-damage', 'result-formation', 'debrief-skip-school']) byId(id).hidden = true;
-    setText(byId('retry'), 'Rematch');
+    setText(byId('retry'), playback ? 'Watch again' : 'Rematch');
     debriefStart = time;
     changeScreen('debrief', byId('retry'));
     releaseMouse();
@@ -1217,12 +1330,12 @@ function startGame(scene) {
     const compact = window.innerWidth < 575;
     let visibleCount = 0;
     activeInterceptorMarkers.length = 0;
-    for (const interceptor of interceptors) {
+    for (const interceptor of interceptorContacts()) {
       let entry = interceptorMarkers.get(interceptor.id);
       if (!entry) {
         entry = makeContactMarker('threat');
         entry.marker.dataset.interceptor = interceptor.id;
-        entry.marker.dataset.squadron = interceptor.guardShip ? 'guard' : 'screen';
+        entry.marker.dataset.squadron = interceptor.team === 'green' ? 'ally' : interceptor.guardShip ? 'guard' : 'screen';
         entry.interceptor = interceptor;
         interceptorMarkers.set(interceptor.id, entry);
       }
@@ -1239,7 +1352,7 @@ function startGame(scene) {
       }
       entry.distance = interceptorPoint.distanceTo(renderPosition);
       entry.obscured = contact.obscured;
-      if (!contact.obscured) visibleCount++;
+      if (!contact.obscured && interceptor.team !== 'green') visibleCount++;
       entry.priority = contact.obscured ? 0 : threatPriority[phase] ?? 0;
       const obstructed = warships.some((warship) => {
         if (!isActiveWarship(warship)) return false;
@@ -1250,7 +1363,7 @@ function startGame(scene) {
         return blocked !== null && blocked < .997;
       });
       marker.classList.toggle('is-obscured', contact.obscured || obstructed || Boolean(traceDebris(flight.debris, scene.cameraPosition, interceptorPoint)));
-      const name = compact ? interceptor.id : interceptorName(interceptor);
+      const name = compact && !interceptor.team ? interceptor.id : interceptorName(interceptor);
       const armor = flight.gunner ? ` · ${Math.ceil(interceptor.integrity * 10) / 10}/${INTERCEPTOR_STATS.integrity}` : '';
       const attack = interceptor.beamSuppression > 0 ? ` · EMI ${Math.ceil(interceptor.beamSuppression)} s`
         : interceptor.beam?.warning ? ' · Aiming' : interceptor.beam?.pointDefense ? ' · PD' : interceptor.beam ? ' · Beam' : '';
@@ -1268,7 +1381,7 @@ function startGame(scene) {
     }
 
     activeInterceptorMarkers.sort((a, b) => b.priority - a.priority || a.distance - b.distance);
-    const threat = activeInterceptorMarkers.find((entry) => !entry.obscured)?.interceptor;
+    const threat = activeInterceptorMarkers.find((entry) => !entry.obscured && entry.interceptor.team !== 'green')?.interceptor;
     const launchIn = carrier?.scout.detectedPlayer && isActiveWarship(carrier) && moduleOnline(carrier, carrier.ship.interceptorLaunch.targetId) &&
       carrier.emiHoldRemaining <= 0 && vacantScreenSlot(interceptors, carrier) !== -1 ? squadron.nextLaunch : null;
     const squadronDown = squadron && squadron.nextLaunch === null && !interceptors.length;
@@ -1291,11 +1404,11 @@ function startGame(scene) {
     const phase = threat.phase;
     hud.threat.dataset.squadron = threat.guardShip ? 'guard' : 'screen';
     if (hud.threat.dataset.phase !== phase) hud.threat.dataset.phase = phase;
-    const status = threat.duel && phase === 'chase' && threat.contact === 'search' ? 'searching around wreckage'
-      : threat.duel && threat.beamCooldown > .05 ? `reloading · ${threat.beamCooldown.toFixed(1)} s`
-      : threat.duel && phase === 'chase' ? 'maneuvering' : threat.beam?.mineDefense ? 'cleared a mine'
+    const status = threat.team && phase === 'chase' && threat.contact === 'search' ? 'searching around wreckage'
+      : threat.team && threat.beamCooldown > .05 ? `reloading · ${threat.beamCooldown.toFixed(1)} s`
+      : threat.team && phase === 'chase' ? 'maneuvering' : threat.beam?.mineDefense ? 'cleared a mine'
       : phase === 'chase' && threat.contact === 'search' ? threatLabels.search : threatLabels[phase];
-    setText(hud.threat, threat.duel ? `${DUEL_OPPONENT_NAME} · ${status}` : `${visibleCount} active · ${interceptorName(threat)} ${status}`);
+    setText(hud.threat, threat.team ? `${interceptorName(threat)} · ${status}` : `${visibleCount} active · ${interceptorName(threat)} ${status}`);
   }
 
   function placeContactLabels() {
@@ -1389,6 +1502,12 @@ function startGame(scene) {
     }
   }
 
+  function interceptorContacts() {
+    if (!flight.dogfight) return flight.interceptors;
+    const { green, red, followed } = flight.dogfight;
+    return [...red, ...green.filter((fighter) => fighter !== followed)];
+  }
+
   function updateRadar(time) {
     if (time - lastRadarDraw < 1 / 30 - 1e-6) return;
     lastRadarDraw = time;
@@ -1404,9 +1523,8 @@ function startGame(scene) {
       contact.velocity = sensed.obscured || flight.school?.guide ? null : pose.velocity;
       radarContacts.warships.push(contact);
     }
-    const { interceptors } = flight;
     radarContacts.interceptors.length = 0;
-    for (const [index, interceptor] of interceptors.entries()) {
+    for (const [index, interceptor] of interceptorContacts().entries()) {
       const contact = radarInterceptorPool[index] ??= { position: new Vector3(), velocity: new Vector3() };
       const sensed = sensorContacts.get(interceptor);
       if (!sensed?.known) continue;
@@ -1414,6 +1532,7 @@ function startGame(scene) {
       contact.obscured = sensed.obscured;
       contact.velocity.subVectors(interceptor.position, interceptor.previousPosition).divideScalar(FIXED_STEP);
       contact.guard = Boolean(interceptor.guardShip);
+      contact.ally = interceptor.team === 'green';
       radarContacts.interceptors.push(contact);
     }
     radarContacts.mines = flight.mines;
@@ -1433,9 +1552,9 @@ function startGame(scene) {
     meter.setAttribute('aria-valuetext', unlimited ? 'No fuel limit' : `${display} of booster burn`);
   }
 
-  function updateFlightInstruments(brakingDistance) {
+  function updateFlightInstruments(brakingDistance, subject = flight) {
     inverseOrientation.copy(renderOrientation).invert();
-    localVelocity.copy(flight.velocity).applyQuaternion(inverseOrientation);
+    localVelocity.copy(subject.velocity).applyQuaternion(inverseOrientation);
     attitude.setFromQuaternion(renderOrientation);
     setText(hud.forward, axisSpeed(-localVelocity.z, 'Fwd', 'Aft'));
     setText(hud.lateral, axisSpeed(localVelocity.x, 'R', 'L'));
@@ -1444,7 +1563,7 @@ function startGame(scene) {
     setText(hud.bank, attitudeAngle(-attitude.z, 'R', 'L'));
     setText(hud.brakeRange, brakingDistance === null ? '—' : `${Math.ceil(brakingDistance)} u`);
 
-    if (flight.school || flight.duelOpponent) return;
+    if (flight.school || flight.dogfight) return;
 
     const { scout, name } = trackedWarship;
     const { friendlyFire, debrisImpact, lastEscape } = flight;
@@ -1553,15 +1672,42 @@ function startGame(scene) {
     }
   }
 
-  function updateFlightReadouts() {
+  function updateCollisionAssistHud() {
+    const assist = flight.collisionAvoidance;
+    if (!assist) return;
+    const state = !assist.enabled ? 'off' : assist.obstacle ? 'avoiding' : 'on';
+    if (hud.collisionAssist.dataset.state === state) return;
+    hud.collisionAssist.dataset.state = state;
+    hud.collisionAssist.setAttribute('aria-pressed', String(assist.enabled));
+    setText(hud.collisionAssistStatus, state === 'off' ? 'Off' : state === 'avoiding' ? 'Avoiding' : 'On');
+  }
+
+  function toggleCollisionAssist() {
+    if (watchingFlight()) return;
+    const assist = phase === 'flight' && flight.collisionAvoidance;
+    if (!assist) return;
+    assist.enabled = !assist.enabled;
+    assist.obstacle = null;
+    assist.label = '';
+    assist.nextScanAt = flight.time;
+    preferences.collisionAssist = assist.enabled;
+    savePreferences();
+    updateCollisionAssistHud();
+  }
+
+  function updateFlightReadouts(subject = flight) {
     const recoil = Boolean(flight.weapon?.recoil);
     const rcsActive = flight.rcsBurning || recoil;
     const boost = flight.boostLevel === 2 ? (rcsActive ? '2× boost + RCS' : '2× boost') : (rcsActive ? 'Main + RCS' : 'Booster');
-    const drive = flight.braking ? 'RCS braking'
+    const drive = subject !== flight ? (subject.avoidance.lengthSq() > 0 ? 'RCS avoiding'
+      : subject.driveSpeed > 0 ? 'Booster' : subject.rcsBrake > .07 || subject.rcsTurn.lengthSq() > .005 ? 'RCS' : 'Coasting')
+      : flight.collisionAvoidance?.obstacle ? 'RCS avoiding'
+      : flight.braking ? 'RCS braking'
       : flight.boosting ? boost : recoil ? 'Recoil RCS' : rcsActive ? 'RCS' : 'Coasting';
-    setText(hud.speed, String(Math.round(flight.speed)));
+    setText(hud.speed, String(Math.round(subject === flight ? flight.speed : subject.velocity.length())));
     setText(hud.mass, flight.capital ? `${(flight.mass / 1000).toFixed(1)} t` : `${flight.mass.toFixed(1)} kg`);
     setText(hud.drive, drive);
+    updateCollisionAssistHud();
     updateFuelGauge();
     setText(hud.time, `${flight.time.toFixed(1)} s`);
   }
@@ -1616,14 +1762,15 @@ function startGame(scene) {
   }
 
   function updateHud(alpha) {
-    renderPosition.lerpVectors(flight.previousPosition, flight.position, alpha);
-    renderOrientation.slerpQuaternions(flight.previousOrientation, flight.orientation, alpha);
+    const subject = flight.dogfight?.followed ?? flight;
+    renderPosition.lerpVectors(subject.previousPosition, subject.position, alpha);
+    renderOrientation.slerpQuaternions(subject.previousOrientation, subject.orientation, alpha);
     if (flight.school) {
       updateSchoolHud(alpha);
       return;
     }
-    if (flight.duelOpponent) {
-      updateDuelHud(alpha);
+    if (flight.dogfight) {
+      updateDogfightHud(alpha, subject);
       return;
     }
     if (!isActiveWarship(trackedWarship)) cycleWarship();
@@ -1718,6 +1865,7 @@ function startGame(scene) {
 
     let advice = '';
     if (flight.boundaryWarning) advice = 'You’re leaving the flight area · Turn and thrust toward the fleet';
+    else if (flight.collisionAvoidance?.obstacle) advice = `Collision assist · Avoiding ${flight.collisionAvoidance.label}`;
     else if (!bowDefense?.wreckTarget && bowDefense?.phase === 'tracking') advice = 'Bow beam charging · Move off the bow';
     else if (flight.capital) advice = flight.capital.bowDefense.phase === 'charging' ? 'Keep the bow marker on your target'
       : sortieTime < 6 ? 'Aim with the mouse · F fires the active deck · Tab switches decks' : '';
@@ -1765,38 +1913,100 @@ function startGame(scene) {
     placeContactLabels();
   }
 
-  function updateDuelHud(alpha) {
-    const { duelOpponent } = flight;
-    scoutPosition.lerpVectors(duelOpponent.previousPosition, duelOpponent.position, alpha);
+  function updateDogfightFollow() {
+    const watching = watchingFlight();
+    const control = byId('dogfight-follow');
+    if (watching && control.hidden) {
+      if (!replayMouseLook()) releaseMouse();
+      keys.clear();
+    }
+    control.hidden = !watching;
+    hud.collisionAssist.hidden = watching;
+    hud.weaponKey.hidden = watching;
+    if (!watching) return;
+    control.disabled = flight.dogfight.green.length < 2;
+    const name = interceptorName(flight.dogfight.followed);
+    setText(byId('dogfight-follow-label'), `Watching ${name}`);
+    control.setAttribute('aria-label', control.disabled ? `Watching ${name}` : `Next Green interceptor. Watching ${name}`);
+    if (flight.dogfight.lostPlayer && !playback) setText(byId('flight-mission-objective'), 'Your interceptor was downed. Watch the Green wing finish the match.');
+  }
+
+  function nextDogfightFighter() {
+    if (phase !== 'flight' || !cycleDogfightFighter(flight, watchingFlight())) return;
+    updateDogfightFollow();
+    lastRadarDraw = -Infinity;
+  }
+
+  function replayManeuverCue() {
+    const evasion = playback?.record.evasion;
+    if (!evasion) return '';
+    const { tick } = playback;
+    if (tick < Math.min(evasion.thrustTick, evasion.aimTick)) return 'Watch Green set up its dodge';
+    if (tick < evasion.thrustTick) return 'Red locks its aim';
+    if (tick < evasion.aimTick) return 'Green starts the dodge before Red locks its aim';
+    if (tick < evasion.fireTick) return 'Green moves across Red’s aim before it fires';
+    if (tick < evasion.counterAimTick) return 'Red’s beam misses · Green lines up the return shot';
+    if (tick < evasion.counterHitTick) return 'Green lines up the return shot';
+    return 'Green lands the return shot';
+  }
+
+  function updateDogfightHud(alpha, subject) {
+    const { dogfight } = flight;
+    const watching = watchingFlight();
+    updateDogfightFollow();
+    let closest = Infinity;
+    let opponent;
+    for (const enemy of dogfight.red) {
+      fleetPoint.lerpVectors(enemy.previousPosition, enemy.position, alpha);
+      const distance = fleetPoint.distanceToSquared(renderPosition);
+      if (distance >= closest) continue;
+      closest = distance;
+      opponent = enemy;
+      scoutPosition.copy(fleetPoint);
+    }
     scoutOffset.subVectors(scoutPosition, renderPosition);
-    const range = scoutOffset.length();
-    relativeVelocity.subVectors(flight.velocity, duelOpponent.velocity);
+    const range = Math.sqrt(closest);
+    relativeVelocity.subVectors(subject.velocity, opponent.velocity);
     const closing = Math.round(closingSpeed(scoutOffset, relativeVelocity));
     setText(hud.closing, `${closing > 0 ? '+' : ''}${closing} u/s`);
     hud.closing.dataset.state = closing < 0 ? 'opening' : 'closing';
     front.set(0, 0, -1).applyQuaternion(renderOrientation);
     aimPoint.copy(renderPosition).addScaledVector(front, Math.max(65, range));
     positionMarker(noseMarker, scene.project(aimPoint), false);
-    driftMarker.hidden = flight.speed <= .1;
+    driftMarker.hidden = subject.velocity.lengthSq() <= .01;
     if (!driftMarker.hidden) {
-      aimPoint.copy(renderPosition).addScaledVector(flight.travel, Math.max(65, range));
+      aimPoint.copy(renderPosition).addScaledVector(front.copy(subject.velocity).normalize(), Math.max(65, range));
       positionMarker(driftMarker, scene.project(aimPoint), true);
     }
     const remaining = Math.max(0, Math.ceil(flight.mission.boundaryRadius - flight.position.length()));
     const covered = traceDebris(flight.debris, renderPosition, scoutPosition, INTERCEPTOR_STATS.beamRadius);
     setText(hud.ambush, `${Math.ceil(range).toLocaleString()} u`);
-    setText(hud.defense, `Green hull ${flight.integrity}/${flight.maxIntegrity}`);
-    hud.defense.dataset.alert = flight.integrity < flight.maxIntegrity ? 'active' : 'idle';
-    setText(hud.ambushProgress, `Red hull ${duelOpponent.integrity}/${INTERCEPTOR_STATS.integrity}`);
-    setText(hud.advice, flight.boundaryWarning ? `Arena edge · ${remaining.toLocaleString()} u · Turn back`
-      : covered ? 'Wreckage between fighters'
-        : range > INTERCEPTOR_STATS.beamRange ? 'Close to 2,000 u to fire'
-        : flight.weapon.cooldown > 0 ? 'Strafe while your beam reloads' : 'Line up the Red Interceptor and press Space');
-    const rotation = mouseStatus === 'locked' ? 'Mouse rotate' : 'WASD/QE rotate';
-    setText(hud.inputHint, `${rotation} · Arrows thrust · Shift boost · R reverse · Space fire · B brake · C camera · Z zoom`);
-    updateWeaponStatus(false);
-    updateFlightInstruments(null);
-    updateFlightReadouts();
+    setText(hud.defense, `${interceptorName(subject)} hull ${subject.integrity}/${flight.dogfight.pilotIntegrity ?? INTERCEPTOR_STATS.integrity}`);
+    hud.defense.dataset.alert = subject.integrity < INTERCEPTOR_STATS.integrity ? 'active' : 'idle';
+    setText(hud.ambushProgress, dogfightScore(dogfight));
+    if (subject !== flight) {
+      const beamState = subject.beam?.warning ? 'Aiming' : subject.beam ? 'Firing' : subject.beamCooldown > .05
+        ? `Reloading · ${subject.beamCooldown.toFixed(1)} s` : 'Ready';
+      hud.weapon.dataset.state = subject.beam?.warning || subject.beamCooldown > .05 ? 'cooling' : subject.beam ? 'hit' : 'ready';
+      setText(hud.weapon, beamState);
+      noseMarker.classList.toggle('is-firing', Boolean(subject.beam && !subject.beam.warning));
+    } else updateWeaponStatus(true);
+    if (watching) {
+      setText(hud.advice, replayManeuverCue());
+      const orbitHint = mouseStatus === 'locked' ? 'Mouse orbit'
+        : mouseStatus === 'unavailable' ? 'Drag to orbit' : 'Click to orbit';
+      const cameraHints = replayMouseLook() ? `${orbitHint} · Wheel zoom · C camera` : 'C camera · Z zoom';
+      setText(hud.inputHint, `${dogfight.green.length > 1 ? 'T next Green · ' : ''}${cameraHints}`);
+    } else {
+      setText(hud.advice, flight.boundaryWarning ? `Arena edge · ${remaining.toLocaleString()} u · Turn back`
+        : flight.collisionAvoidance.obstacle ? `Collision assist · Avoiding ${flight.collisionAvoidance.label}`
+          : covered ? 'Wreckage between fighters' : range > INTERCEPTOR_STATS.beamRange ? 'Close to 2,000 u to fire'
+            : flight.weapon.cooldown > 0 ? 'Strafe while your beam reloads' : 'Line up a Red interceptor and press Space');
+      const rotation = mouseStatus === 'locked' ? 'Mouse rotate' : 'WASD/QE rotate';
+      setText(hud.inputHint, `${rotation} · Arrows thrust · Shift boost · R reverse · Space fire · B brake · C camera · Z zoom`);
+    }
+    updateFlightInstruments(null, subject);
+    updateFlightReadouts(subject);
     updateInterceptorThreat(alpha);
     placeContactLabels();
   }
@@ -1807,19 +2017,17 @@ function startGame(scene) {
     lastFrame = time;
 
     if (phase === 'flight') {
-      if (flight.capital || mouseStatus !== 'pending') accumulator += delta;
-      while (accumulator >= FIXED_STEP && !flight.result) {
-        const controls = readInput();
-        stepFlight(flight, controls);
-        accumulator -= FIXED_STEP;
-        if (flight.school && !flight.result && advanceSchoolDrill(flight, controls, FIXED_STEP)) {
-          flight.school = createSchoolDrill(flight.school.index + 1, flight.time, flight.position);
-          updateSchoolObjective();
-        }
+      if (playback || flight.capital || mouseStatus !== 'pending') {
+        accumulator += delta * (playback?.record.drill || playback?.record.evasion ? .5 : 1);
       }
-      if (flight.result) {
+      while (accumulator >= FIXED_STEP && !flight.result && !playback?.status) {
+        accumulator -= FIXED_STEP;
+        if (playback) advanceDogfightReplay(playback);
+        else stepLiveFlight();
+      }
+      if (flight.result || playback?.status) {
         finish(time);
-        scene.renderDebrief(flight, 0, preferences.reducedMotion);
+        renderFinishedFlight(0);
       } else {
         const alpha = accumulator / FIXED_STEP;
         scene.renderFlight(flight, flightView(), delta, alpha, preferences.reducedMotion, zoomed);
@@ -1831,13 +2039,27 @@ function startGame(scene) {
       scene.renderGarage(previewConfiguration, preview, previewFleet, previewMode, inspectedShip);
     } else if (phase === 'debrief') {
       if (debriefStart === undefined) debriefStart = time;
-      scene.renderDebrief(flight, time - debriefStart, preferences.reducedMotion);
+      renderFinishedFlight(time - debriefStart);
     } else if (redrawPause) {
       scene.renderFlight(flight, flightView(), 0, 1, preferences.reducedMotion, zoomed);
       redrawPause = false;
     }
 
     requestAnimationFrame(frame);
+  }
+
+  function stepLiveFlight() {
+    const controls = readInput();
+    stepFlight(flight, controls);
+    if (flight.school && !flight.result && advanceSchoolDrill(flight, controls, FIXED_STEP)) {
+      flight.school = createSchoolDrill(flight.school.index + 1, flight.time, flight.position);
+      updateSchoolObjective();
+    }
+  }
+
+  function renderFinishedFlight(timeSince) {
+    if (playback && !flight.result) scene.renderFlight(flight, flightView(), 0, 1, preferences.reducedMotion, zoomed);
+    else scene.renderDebrief(flight, timeSince, preferences.reducedMotion);
   }
 
   for (const mode of ['fleet', 'craft']) {
@@ -1876,6 +2098,26 @@ function startGame(scene) {
     }
   }
 
+  const dogfightTeam = byId('dogfight-size');
+  const dogfightMode = byId('dogfight-mode');
+  const replayFile = byId('dogfight-replay-file');
+  byId('open-dogfight-replay').addEventListener('click', () => replayFile.click());
+  replayFile.addEventListener('change', () => {
+    const [file] = replayFile.files;
+    replayFile.value = '';
+    void openReplay(file);
+  });
+  dogfightTeam.value = String(preferences.dogfightSize);
+  dogfightMode.value = preferences.dogfightMode;
+  for (const control of [dogfightTeam, dogfightMode]) {
+    control.addEventListener('change', () => {
+      preferences.dogfightSize = dogfightSize(dogfightTeam.value);
+      preferences.dogfightMode = dogfightMode.value;
+      updateMission();
+      savePreferences();
+    });
+  }
+
   for (const [id, setting, property] of [['input-style', 'inputStyle', 'value'], ['invert-y', 'invertY', 'checked'], ['reduced-motion', 'reducedMotion', 'checked']]) {
     const control = byId(id);
     control[property] = preferences[setting];
@@ -1904,6 +2146,9 @@ function startGame(scene) {
     switchCamera();
     if (event.detail > 0) canvas.focus({ preventScroll: true });
   });
+  canvas.addEventListener('click', () => {
+    if (phase === 'flight' && replayMouseLook() && mouseStatus !== 'locked') captureMouse();
+  });
   hud.bridgeDeck.addEventListener('click', (event) => {
     switchBridge();
     if (event.detail > 0) canvas.focus({ preventScroll: true });
@@ -1911,6 +2156,14 @@ function startGame(scene) {
 
   byId('warship-button').addEventListener('click', (event) => {
     cycleWarship();
+    if (event.detail > 0) canvas.focus({ preventScroll: true });
+  });
+  hud.collisionAssist.addEventListener('click', (event) => {
+    toggleCollisionAssist();
+    if (event.detail > 0) canvas.focus({ preventScroll: true });
+  });
+  byId('dogfight-follow').addEventListener('click', (event) => {
+    nextDogfightFighter();
     if (event.detail > 0) canvas.focus({ preventScroll: true });
   });
 
@@ -1930,6 +2183,11 @@ function startGame(scene) {
       updateCameraLabel();
     } else if (event.code === 'KeyY' && !event.repeat) {
       cycleWarship();
+    } else if (event.code === 'KeyT' && flight.dogfight && watchingFlight()) {
+      event.preventDefault();
+      if (!event.repeat) nextDogfightFighter();
+    } else if (event.code === 'KeyX' && !event.repeat) {
+      toggleCollisionAssist();
     } else if (flight.capital && (event.code === 'KeyF' || event.code === 'Space')) {
       if (event.code === 'Space' && event.target instanceof HTMLButtonElement) return;
       event.preventDefault();
@@ -1939,6 +2197,7 @@ function startGame(scene) {
     } else if (flightKeys.has(event.code)) {
       if (event.code === 'Space' && event.target instanceof HTMLButtonElement) return;
       event.preventDefault();
+      if (watchingFlight()) return;
       if (!flight.school || !event.repeat) keys.add(event.code);
     }
   });
@@ -1952,21 +2211,35 @@ function startGame(scene) {
   document.addEventListener('pointerlockerror', mouseUnavailable);
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === canvas) {
-      if (phase === 'flight') mouseStatus = 'locked';
+      if (phase === 'flight' && canCaptureMouse()) mouseStatus = 'locked';
       else releaseMouse();
     } else if (phase === 'flight' && mouseStatus === 'locked') {
       pause();
     }
   });
 
+  document.addEventListener('wheel', (event) => {
+    if (phase !== 'flight' || !replayMouseLook()) return;
+    event.preventDefault();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? window.innerHeight : 1);
+    const scale = Math.exp(Math.max(-240, Math.min(240, delta)) * .0025);
+    scene.zoomWideChase(scale, flight.mission.boundaryRadius);
+  }, { passive: false });
+
   document.addEventListener('mousemove', (event) => {
-    const dragAim = phase === 'flight' && flight.capital && mouseStatus === 'unavailable' && (event.buttons & 1) && event.target === canvas;
+    if (phase !== 'flight') return;
+    const wideLook = replayMouseLook();
+    const dragAim = (wideLook || (flight.capital && mouseStatus === 'unavailable')) && (event.buttons & 1) && event.target === canvas;
     if (mouseStatus !== 'locked' && !dragAim) return;
     const scale = 0.009 * preferences.sensitivity;
     const vertical = preferences.invertY ? 1 : -1;
+    const gain = scale * (zoomed ? .225 : .45);
+    if (wideLook) {
+      scene.orbitWideChase(-event.movementX * gain, event.movementY * gain * vertical);
+      return;
+    }
     if (flight.capital) {
       const { sight } = flight.capital;
-      const gain = scale * (zoomed ? .225 : .45);
       sight.yaw = Math.max(-2.25, Math.min(2.25, sight.yaw - event.movementX * gain));
       sight.pitch = Math.max(-1.2, Math.min(1.2, sight.pitch + event.movementY * gain * vertical));
       flight.capital.scanIn = 0;

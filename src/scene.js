@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { battleshipSight } from './battleship.js';
 import { MAX_DEBRIS, traceDebris } from './debris.js';
+import { EXHAUST_TRAIL, makeExhaustTrails } from './exhaust-trails.js';
 import { BREAKUP_DURATION, RCS_JETS, SCOUT, traceHull } from './flight.js';
 import { MINE_LIMIT } from './mines.js';
 import { shieldContains } from './shield-shape.js';
@@ -9,6 +10,12 @@ import { smokeDensityAt, smokeFade } from './smoke.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const FORWARD = new THREE.Vector3(0, 0, -1);
+const FLIGHT_CAMERA_NEAR = .3;
+const FLIGHT_CAMERA_FAR = 20000;
+const WIDE_CHASE_DISTANCE = 165;
+const WIDE_CHASE_HEIGHT = 70;
+const WIDE_CHASE_MIN_DISTANCE = 55;
+const WIDE_CHASE_FRAME_MARGIN = 200;
 const PLATE_NORMAL = new THREE.Vector3(0, 0, 1);
 const STANDARD_DRIVE = { nozzles: [[-88, 2], [88, 2]], z: 134.5, radius: 9.2 };
 const CARRIER_DRIVE = {
@@ -827,10 +834,11 @@ function makeScoutDrive(group, { nozzles, z: stern, radius, pulseScale }) {
   group.add(boosters, pulses);
 
   const axis = new THREE.Vector3();
+  const trailSlots = new Uint8Array(12);
   let count = 0;
   let motionScale = 1;
 
-  function pulse(x, y, z, axisName, sign, level) {
+  function pulse(slot, x, y, z, axisName, sign, level) {
     axis.set(0, 0, 0);
     axis[axisName] = sign;
     if (pulseScale) mount.position.set(x * pulseScale[0], y * pulseScale[1], z * (z > 0 ? pulseScale[2] : pulseScale[3]));
@@ -839,10 +847,11 @@ function makeScoutDrive(group, { nozzles, z: stern, radius, pulseScale }) {
     const extent = .48 + .52 * level;
     mount.scale.set(extent, extent, (.54 + 2.1 * level) * motionScale);
     mount.updateMatrix();
+    trailSlots[count] = slot * 2 + Number(sign > 0);
     pulses.setMatrixAt(count++, mount.matrix);
   }
 
-  return (state, reducedMotion) => {
+  return (state, reducedMotion, trails) => {
     boosters.visible = Boolean(state?.boosting);
     boosters.scale.z = reducedMotion ? 5 : 9.8;
     boosterMaterial.opacity = reducedMotion ? .57 : .86;
@@ -854,52 +863,68 @@ function makeScoutDrive(group, { nozzles, z: stern, radius, pulseScale }) {
 
     if (force && Math.abs(force.x) > .025) {
       const side = -Math.sign(force.x);
-      pulse(side * 110, -3, -91, 'x', side, Math.abs(force.x));
-      pulse(side * 109, 3, 106, 'x', side, Math.abs(force.x));
+      pulse(0, side * 110, -3, -91, 'x', side, Math.abs(force.x));
+      pulse(1, side * 109, 3, 106, 'x', side, Math.abs(force.x));
     }
     if (force && Math.abs(force.y) > .025) {
       const side = -Math.sign(force.y);
       const y = side > 0 ? 13 : -18;
-      pulse(-81, y, -22, 'y', side, Math.abs(force.y));
-      pulse(81, y, -22, 'y', side, Math.abs(force.y));
+      pulse(2, -81, y, -22, 'y', side, Math.abs(force.y));
+      pulse(3, 81, y, -22, 'y', side, Math.abs(force.y));
     }
     if (force && Math.abs(force.z) > .025) {
       const side = -Math.sign(force.z);
       const z = side > 0 ? 143 : -248;
       const span = side > 0 ? 42 : 23;
-      pulse(-span, -7, z, 'z', side, Math.abs(force.z));
-      pulse(span, -7, z, 'z', side, Math.abs(force.z));
+      pulse(4, -span, -7, z, 'z', side, Math.abs(force.z));
+      pulse(5, span, -7, z, 'z', side, Math.abs(force.z));
     }
     if (torque && Math.abs(torque.x) > .025) {
       const side = Math.sign(torque.x);
-      pulse(8, -side * 23, -224, 'y', -side, Math.abs(torque.x));
-      pulse(-40, side * 27, 98, 'y', side, Math.abs(torque.x));
+      pulse(6, 8, -side * 23, -224, 'y', -side, Math.abs(torque.x));
+      pulse(7, -40, side * 27, 98, 'y', side, Math.abs(torque.x));
     }
     if (torque && Math.abs(torque.y) > .025) {
       const side = Math.sign(torque.y);
-      pulse(side * 33, 5, -234, 'x', side, Math.abs(torque.y));
-      pulse(-side * 110, -5, 123, 'x', -side, Math.abs(torque.y));
+      pulse(8, side * 33, 5, -234, 'x', side, Math.abs(torque.y));
+      pulse(9, -side * 110, -5, 123, 'x', -side, Math.abs(torque.y));
     }
     if (torque && Math.abs(torque.z) > .025) {
       const side = Math.sign(torque.z);
-      pulse(-92, side > 0 ? 14 : -18, -66, 'y', side, Math.abs(torque.z));
-      pulse(92, side < 0 ? 14 : -18, -66, 'y', -side, Math.abs(torque.z));
+      pulse(10, -92, side > 0 ? 14 : -18, -66, 'y', side, Math.abs(torque.z));
+      pulse(11, 92, side < 0 ? 14 : -18, -66, 'y', -side, Math.abs(torque.z));
     }
     pulses.count = count;
     if (count) pulses.instanceMatrix.needsUpdate = true;
+    trails?.sample(state, boosters, EXHAUST_TRAIL.shipDrive);
+    trails?.sample(state, pulses, EXHAUST_TRAIL.shipRcs, trailSlots);
   };
 }
 
-function makeRcs(group) {
+const INTERCEPTOR_RCS_COLOR = 0xa5f6ff;
+let interceptorJetGeometry;
+
+function interceptorPlumeGeometry() {
+  return interceptorJetGeometry ??= makePlumeGeometry(1.15, 6);
+}
+
+function scaleInterceptorPlume(scale, level, motionScale) {
+  const width = .62 + level * .48;
+  scale.set(width, width, (.55 + level * 1.65) * motionScale);
+}
+
+function makeRcs(group, interceptor = false) {
   const collar = new THREE.CylinderGeometry(.22, .32, .36, 8);
   collar.rotateX(Math.PI / 2);
+  if (interceptor) collar.scale(1.38, 1.38, 1.38);
   const portMaterial = new THREE.MeshStandardMaterial({ color: 0x5c8187, roughness: .7, metalness: .22 });
   const ports = new THREE.InstancedMesh(collar, portMaterial, RCS_JETS.length);
   const exhaust = new THREE.MeshBasicMaterial({
-    color: 0xb2f9eb, vertexColors: true, toneMapped: false, transparent: true, opacity: .8,
+    color: interceptor ? INTERCEPTOR_RCS_COLOR : 0xb2f9eb, vertexColors: true, toneMapped: false, transparent: true, opacity: .8,
     depthWrite: false, blending: THREE.AdditiveBlending,
   });
-  const plumes = new THREE.InstancedMesh(makePlumeGeometry(.25, 6), exhaust, RCS_JETS.length);
+  const plumeGeometry = interceptor ? interceptorPlumeGeometry() : makePlumeGeometry(.25, 6);
+  const plumes = new THREE.InstancedMesh(plumeGeometry, exhaust, RCS_JETS.length);
   plumes.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   plumes.frustumCulled = false;
   plumes.count = 0;
@@ -907,9 +932,17 @@ function makeRcs(group) {
   const mount = new THREE.Object3D();
   const exhaustAxis = new THREE.Vector3();
   const forwardExhaust = new THREE.Vector3(0, 0, 1);
+  const trailSlots = new Uint8Array(RCS_JETS.length);
   const poses = RCS_JETS.map((jet, index) => {
     exhaustAxis.fromArray(jet.direction).negate();
-    mount.position.fromArray(jet.position).addScaledVector(exhaustAxis, .32);
+    mount.position.fromArray(jet.position);
+    if (interceptor) {
+      // Mount the same eight jets along the wider fighter's forward hull and wing roots.
+      mount.position.x *= mount.position.z < 0 ? 2.15 : 3.3;
+      mount.position.y *= 1.9;
+      mount.position.z *= 2.05;
+    }
+    mount.position.addScaledVector(exhaustAxis, .32);
     mount.quaternion.setFromUnitVectors(forwardExhaust, exhaustAxis);
     mount.updateMatrix();
     ports.setMatrixAt(index, mount.matrix);
@@ -917,21 +950,25 @@ function makeRcs(group) {
   });
   group.add(ports, plumes);
 
-  return (levels, recoil = 0) => {
+  return (levels, recoil = 0, reducedMotion = false, trails, owner) => {
     let count = 0;
+    if (interceptor) exhaust.opacity = reducedMotion ? .58 : .88;
     for (let index = 0; index < poses.length; index++) {
       const compensation = RCS_JETS[index].direction[2] < 0 ? recoil : 0;
       const level = Math.max(levels?.[index] ?? 0, compensation);
-      if (level <= .008) continue;
+      if (level <= (interceptor ? .07 : .008)) continue;
       const pose = poses[index];
       mount.position.copy(pose.position);
       mount.quaternion.copy(pose.rotation);
-      mount.scale.set(.58 + .42 * level, .58 + .42 * level, .12 + .38 * level);
+      if (interceptor) scaleInterceptorPlume(mount.scale, level, reducedMotion ? .62 : 1);
+      else mount.scale.set(.58 + .42 * level, .58 + .42 * level, .12 + .38 * level);
       mount.updateMatrix();
+      trailSlots[count] = index;
       plumes.setMatrixAt(count++, mount.matrix);
     }
     plumes.count = count;
     if (count) plumes.instanceMatrix.needsUpdate = true;
+    trails?.sample(owner, plumes, interceptor ? EXHAUST_TRAIL.interceptorRcs : EXHAUST_TRAIL.torpedoRcs, trailSlots);
   };
 }
 
@@ -1170,13 +1207,10 @@ function makeCombatEffects() {
   return { group, show, showBlast };
 }
 
-let interceptorJetGeometry;
-
 function makeInterceptorRcs(group) {
-  interceptorJetGeometry ??= makePlumeGeometry(1.15, 6);
-  const material = new THREE.MeshBasicMaterial({ color: 0xa5f6ff, vertexColors: true, transparent: true,
+  const material = new THREE.MeshBasicMaterial({ color: INTERCEPTOR_RCS_COLOR, vertexColors: true, transparent: true,
     depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false });
-  const jets = new THREE.InstancedMesh(interceptorJetGeometry, material, 6);
+  const jets = new THREE.InstancedMesh(interceptorPlumeGeometry(), material, 6);
   jets.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   jets.frustumCulled = false;
   jets.count = 0;
@@ -1184,47 +1218,49 @@ function makeInterceptorRcs(group) {
 
   const placement = new THREE.Object3D();
   const axis = new THREE.Vector3();
+  const trailSlots = new Uint8Array(6);
   let count = 0;
   let motionScale = 1;
-  function pulse(x, y, z, dx, dy, dz, level) {
+  function pulse(slot, x, y, z, dx, dy, dz, level) {
     placement.position.set(x, y, z);
     placement.quaternion.setFromUnitVectors(PLATE_NORMAL, axis.set(dx, dy, dz));
-    const width = .62 + level * .48;
-    placement.scale.set(width, width, (.55 + level * 1.65) * motionScale);
+    scaleInterceptorPlume(placement.scale, level, motionScale);
     placement.updateMatrix();
+    trailSlots[count] = slot * 2 + Number((dx || dy || dz) > 0);
     jets.setMatrixAt(count++, placement.matrix);
   }
 
-  return (steering, brake, reducedMotion) => {
+  return (steering, brake, reducedMotion, trails, owner) => {
     count = 0;
     motionScale = reducedMotion ? .62 : 1;
     material.opacity = reducedMotion ? .58 : .88;
     const yaw = Math.min(1, Math.abs(steering.x));
     if (yaw > .07) {
       const side = Math.sign(steering.x);
-      pulse(-side * 3.7, .2, -4.5, -side, 0, 0, yaw);
-      pulse(side * 6.8, .2, 4.2, side, 0, 0, yaw);
+      pulse(0, -side * 3.7, .2, -4.5, -side, 0, 0, yaw);
+      pulse(1, side * 6.8, .2, 4.2, side, 0, 0, yaw);
     }
     const pitch = Math.min(1, Math.abs(steering.y));
     if (pitch > .07) {
       const side = Math.sign(steering.y);
-      pulse(0, -side * 2.35, -4.5, 0, -side, 0, pitch);
-      pulse(0, side * 2.7, 5.5, 0, side, 0, pitch);
+      pulse(2, 0, -side * 2.35, -4.5, 0, -side, 0, pitch);
+      pulse(3, 0, side * 2.7, 5.5, 0, side, 0, pitch);
     }
     if (brake > .07) {
       // Splay the brake jets so both remain visible head-on while their lateral thrust cancels.
       const spread = .48;
       const forward = -Math.sqrt(1 - spread ** 2);
-      pulse(-6.4, .5, 1.8, -spread, 0, forward, brake);
-      pulse(6.4, .5, 1.8, spread, 0, forward, brake);
+      pulse(4, -6.4, .5, 1.8, -spread, 0, forward, brake);
+      pulse(5, 6.4, .5, 1.8, spread, 0, forward, brake);
     }
     jets.count = count;
     jets.visible = count > 0;
     if (count) jets.instanceMatrix.needsUpdate = true;
+    trails?.sample(owner, jets, EXHAUST_TRAIL.interceptorRcs, trailSlots);
   };
 }
 
-function makeInterceptor(green = false) {
+function makeInterceptor(green = false, manual = green) {
   const group = new THREE.Group();
   const bodyGeometry = profileGeometry([7.9, 5.4, 17.8], [
     [-.5, .23, .34], [-.27, .66, .73], [-.06, 1, 1], [.31, 1, .98], [.5, .79, .69],
@@ -1291,106 +1327,61 @@ function makeInterceptor(green = false) {
   }
   plumes.position.z = 9;
   group.add(plumes);
-  const showRcs = green ? makeRcs(group) : makeInterceptorRcs(group);
+  const showRcs = manual ? makeRcs(group, true) : makeInterceptorRcs(group);
+  let showRecordedRcs;
   group.visible = false;
 
   const heading = new THREE.Vector3();
   const direction = new THREE.Vector3();
   const steering = new THREE.Vector3();
   const inverse = new THREE.Quaternion();
-  if (green) return {
+  if (manual) return {
     group,
-    showDrive(state, reducedMotion) {
-      showRcs(state?.rcsLevels);
+    showDrive(state, reducedMotion, trails) {
+      showRcs(state?.rcsLevels, 0, reducedMotion, trails, state);
       plumes.visible = Boolean(state?.boosting);
       plumes.scale.z = reducedMotion ? .92 : 1.6;
       exhaustMaterial.opacity = reducedMotion ? .62 : .92;
+      trails?.sample(state, plumes, EXHAUST_TRAIL.interceptorDrive);
     },
   };
   return {
     group,
-    show(state, alpha, reducedMotion) {
+    show(state, alpha, reducedMotion, trails) {
       group.visible = Boolean(state);
       if (!state) return;
       const look = INTERCEPTOR_LOOKS[state.phase] ?? INTERCEPTOR_LOOKS.patrol;
       const guard = Boolean(state.guardShip);
       group.position.lerpVectors(state.previousPosition, state.position, alpha);
-      // The interceptor mesh points along local -Z; Object3D.lookAt aims local +Z.
-      direction.lerpVectors(state.previousDirection, state.direction, alpha);
-      if (direction.lengthSq() < .001) direction.copy(state.direction);
-      heading.copy(group.position).sub(direction);
-      group.lookAt(heading);
-      steering.copy(state.rcsTurn).applyQuaternion(inverse.copy(group.quaternion).invert());
-      if (!reducedMotion) group.rotateZ(-.23 * steering.x);
-      showRcs(steering, state.rcsBrake, reducedMotion);
+      const pilot = state.pilotControlled ? state : state.combatPilot?.active ? state.combatPilot : null;
+      if (pilot) {
+        group.quaternion.slerpQuaternions(pilot.previousOrientation, pilot.orientation, alpha);
+        showRecordedRcs ??= makeRcs(group, true);
+        showRecordedRcs(pilot.rcsLevels, 0, reducedMotion, trails, state);
+        showRcs(steering.set(0, 0, 0), 0, reducedMotion);
+      } else {
+        showRecordedRcs?.(null);
+        // The interceptor mesh points along local -Z; Object3D.lookAt aims local +Z.
+        direction.lerpVectors(state.previousDirection, state.direction, alpha);
+        if (direction.lengthSq() < .001) direction.copy(state.direction);
+        heading.copy(group.position).sub(direction);
+        group.lookAt(heading);
+        steering.copy(state.rcsTurn).applyQuaternion(inverse.copy(group.quaternion).invert());
+        if (!reducedMotion) group.rotateZ(-.23 * steering.x);
+        showRcs(steering, state.rcsBrake, reducedMotion, trails, state);
+      }
       const guardColor = state.beamSuppression > 0 ? 0x547197 : 0x72b0ff;
       const screenColor = state.beamSuppression > 0 ? 0x91605d : look.color;
-      lightMaterial.color.setHex(guard ? guardColor : screenColor);
-      body.material.color.setHex(guard ? 0x74aeff : 0xff9887);
-      wing.material.color.setHex(guard ? 0x3f71c5 : 0x9b4f4c);
+      lightMaterial.color.setHex(green ? lightColor : guard ? guardColor : screenColor);
+      body.material.color.setHex(green ? 0xffffff : guard ? 0x74aeff : 0xff9887);
+      wing.material.color.setHex(green ? 0x397d57 : guard ? 0x3f71c5 : 0x9b4f4c);
       beaconMaterial.color.copy(lightMaterial.color);
       exhaustMaterial.color.copy(lightMaterial.color);
       exhaustMaterial.opacity = look.intensity * (reducedMotion ? .74 : 1);
-      const thrust = look.thrust * Math.min(1, state.driveSpeed / 100);
+      const thrust = pilot ? (pilot.boostLevel > 0 ? 1.6 : 0) : look.thrust * Math.min(1, state.driveSpeed / 100);
       plumes.visible = thrust > 0;
       plumes.scale.z = (reducedMotion ? .68 : 1) * thrust;
-    },
-  };
-}
-
-function makeTrail() {
-  const history = Array.from({ length: 40 }, () => new THREE.Vector3());
-  const vertices = new Float32Array(history.length * 3);
-  const colors = new Float32Array(history.length * 3);
-  const geometry = new THREE.BufferGeometry();
-  const position = new THREE.BufferAttribute(vertices, 3).setUsage(THREE.DynamicDrawUsage);
-  const color = new THREE.BufferAttribute(colors, 3).setUsage(THREE.DynamicDrawUsage);
-  geometry.setAttribute('position', position);
-  geometry.setAttribute('color', color);
-  const mesh = new THREE.Line(geometry, new THREE.LineBasicMaterial({
-    vertexColors: true, transparent: true, opacity: .8, depthWrite: false, toneMapped: false, blending: THREE.AdditiveBlending,
-  }));
-  mesh.frustumCulled = false;
-  let next = 0;
-  let count = 0;
-  let sampleTime = -Infinity;
-  let emitting = false;
-
-  return {
-    mesh,
-    reset() {
-      next = 0;
-      count = 0;
-      sampleTime = -Infinity;
-      emitting = false;
-      geometry.setDrawRange(0, 0);
-    },
-    update(point, time, tint, boosting) {
-      if (boosting && !emitting) {
-        next = 0;
-        count = 0;
-        sampleTime = -Infinity;
-      }
-      emitting = boosting;
-      if (emitting && time - sampleTime >= 1 / 50) {
-        history[next].copy(point);
-        next = (next + 1) % history.length;
-        count = Math.min(count + 1, history.length);
-        sampleTime = time;
-      }
-      const opacity = emitting ? .8 : .8 * Math.max(0, 1 - (time - sampleTime) / .44);
-      if (count < 2 || opacity === 0) return false;
-      for (let index = 0; index < count; index++) {
-        const previous = emitting && index === 0 ? point : history[(next - index - 1 + history.length) % history.length];
-        const fade = (1 - index / history.length) ** 2.6;
-        position.setXYZ(index, previous.x, previous.y, previous.z);
-        color.setXYZ(index, tint.r * fade, tint.g * fade, tint.b * fade);
-      }
-      geometry.setDrawRange(0, count);
-      position.needsUpdate = true;
-      color.needsUpdate = true;
-      mesh.material.opacity = opacity;
-      return true;
+      trails?.sample(state, plumes, EXHAUST_TRAIL.interceptorDrive);
     },
   };
 }
@@ -1732,7 +1723,7 @@ export function createScene(canvas) {
   renderer.setClearColor(0x060a14);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(56, 1, .3, 20000);
+  const camera = new THREE.PerspectiveCamera(56, 1, FLIGHT_CAMERA_NEAR, FLIGHT_CAMERA_FAR);
   const previewCamera = new THREE.PerspectiveCamera(34, 1, .1, 60000);
   const shipViews = new Map();
   const sky = makeSky();
@@ -1773,22 +1764,24 @@ export function createScene(canvas) {
   schoolHeading.scale.setScalar(11);
   schoolGuide.visible = schoolHeading.visible = false;
   const interceptorViews = [];
+  const greenInterceptorViews = [];
   const interceptorBeamViews = [];
   const interceptorPreviewBounds = new THREE.Sphere(new THREE.Vector3(), 11);
-  const redPreview = {
+  const interceptorPreview = {
     position: new THREE.Vector3(), previousPosition: new THREE.Vector3(),
-    direction: FORWARD, previousDirection: FORWARD, rcsTurn: new THREE.Vector3(),
+    direction: new THREE.Vector3(), previousDirection: new THREE.Vector3(), rcsTurn: new THREE.Vector3(),
     rcsBrake: 0, driveSpeed: 0, phase: 'patrol',
   };
   const wingViews = new Map();
   let playerBattleship;
   let playerInterceptor;
   let playerBowBeam;
-  const trail = makeTrail();
+  let cameraSubject;
+  const exhaustTrails = makeExhaustTrails();
   const impact = makeImpact();
   scene.add(sky.group, sky.dust, torpedo.group, beamView.group, bowBeamView.group,
     ...auxiliaryBeamViews.map(({ group }) => group),
-    combat.group, debrisView.group, smokeView.group, mineView.mesh, breakupView.group, trail.mesh, impact.group, impact.breach);
+    combat.group, debrisView.group, smokeView.group, mineView.mesh, breakupView.group, exhaustTrails.mesh, impact.group, impact.breach);
   scene.add(schoolGuide, schoolHeading);
   scene.add(new THREE.HemisphereLight(0xd9e9f7, 0x4b647c, 1.64));
   const daylight = new THREE.DirectionalLight(0xcfedff, 2.85);
@@ -1851,15 +1844,25 @@ export function createScene(canvas) {
     playerBowBeam?.show(ownBeam);
   }
 
-  function showInterceptors(interceptors, alpha, reducedMotion, beamShooter) {
-    while (interceptorViews.length < (interceptors?.length ?? 0)) {
-      const view = makeInterceptor();
-      interceptorViews.push(view);
+  function ensureInterceptorViews(views, count, green) {
+    while (views.length < count) {
+      const view = makeInterceptor(green, false);
+      views.push(view);
       scene.add(view.group);
     }
-    for (const [index, view] of interceptorViews.entries()) view.show(interceptors?.[index], alpha, reducedMotion);
+  }
+
+  function showInterceptors(interceptors, alpha, reducedMotion, beamShooter, trails, allies, hiddenFighter) {
+    ensureInterceptorViews(interceptorViews, interceptors?.length ?? 0, false);
+    ensureInterceptorViews(greenInterceptorViews, allies?.length ?? 0, true);
+    for (const [index, view] of interceptorViews.entries()) view.show(interceptors?.[index], alpha, reducedMotion, trails);
+    for (const [index, view] of greenInterceptorViews.entries()) {
+      const fighter = allies?.[index];
+      view.show(fighter, alpha, reducedMotion, trails);
+      if (fighter && fighter === hiddenFighter) view.group.visible = false;
+    }
     let slot = 0;
-    for (const interceptor of interceptors ?? []) {
+    for (const interceptor of allies?.length ? [...(interceptors ?? []), ...allies] : interceptors ?? []) {
       if (!interceptor.beam || (beamShooter !== undefined && interceptor !== beamShooter)) continue;
       if (slot === interceptorBeamViews.length) {
         const view = makeBeamView(0xffa49c, 0xff4a5c, 1.05, 2.6);
@@ -1867,9 +1870,10 @@ export function createScene(canvas) {
         scene.add(view.group);
       }
       const view = interceptorBeamViews[slot++];
-      if (interceptor.guardShip) view.setColors(0xcde9ff, 0x489bff);
+      if (interceptor.team === 'green') view.setColors(0xd2ffe2, 0x57ff82);
+      else if (interceptor.guardShip) view.setColors(0xcde9ff, 0x489bff);
       else view.setColors(0xffa49c, 0xff4a5c);
-      view.show(interceptor.beam);
+      view.show(interceptor.beam, interceptor === hiddenFighter, camera.up, 7);
     }
     for (; slot < interceptorBeamViews.length; slot++) interceptorBeamViews[slot].show(null);
   }
@@ -1890,7 +1894,7 @@ export function createScene(canvas) {
     for (const view of wingViews.values()) view.group.visible = false;
   }
 
-  function showLatch(view, latch, burnVisible = true) {
+  function showLatch(view, latch, burnVisible = true, trails) {
     const active = latch?.remaining > 0;
     if (active && !view.latch) {
       const group = new THREE.Group();
@@ -1910,10 +1914,11 @@ export function createScene(canvas) {
       group.position.copy(latch.anchor);
       group.quaternion.copy(latch.orientation);
       plume.visible = burnVisible;
+      trails?.sample(latch, plume, EXHAUST_TRAIL.torpedoDrive);
     }
   }
 
-  function showWarships(state, alpha, reducedMotion, focus = null, zoomed = false) {
+  function showWarships(state, alpha, reducedMotion, focus = null, zoomed = false, trails) {
     hideWarships();
     const detailRange = state.warships.length <= 3 ? Infinity : (zoomed ? 3600 : 1800) ** 2;
     for (const [index, warship] of state.warships.entries()) {
@@ -1925,13 +1930,13 @@ export function createScene(canvas) {
       view.group.quaternion.slerpQuaternions(pose.previousOrientation, pose.orientation, alpha);
       view.weaponDetails.visible = focus ? warship === focus : view.group.position.distanceToSquared(state.position) <= detailRange;
       if (!view.group.visible) continue;
-      view.showDrive(focus ? null : pose, reducedMotion);
+      view.showDrive(focus ? null : pose, reducedMotion, trails);
       if (view.weaponDetails.visible) view.showDefense(warship, !focus);
       view.showShield(warship.shield, focus ? 0 : undefined);
       view.showBay(warship.bayShutter);
       view.showDamage(warship.scoutDamage);
       view.showModuleDamage(warship);
-      showLatch(view, warship.latch);
+      showLatch(view, warship.latch, true, trails);
     }
   }
 
@@ -1949,8 +1954,9 @@ export function createScene(canvas) {
   const desiredUp = new THREE.Vector3();
   const chaseOffset = new THREE.Vector3();
   const desiredOffset = new THREE.Vector3();
+  const wideChaseOffset = new THREE.Vector3(0, WIDE_CHASE_HEIGHT, WIDE_CHASE_DISTANCE);
+  const wideChaseAngles = new THREE.Spherical().setFromVector3(wideChaseOffset);
   const aim = new THREE.Vector3();
-  const effectPoint = new THREE.Vector3();
   const projected = new THREE.Vector3();
   const cameraRelative = new THREE.Vector3();
   const surfaceNormal = new THREE.Vector3();
@@ -1992,20 +1998,30 @@ export function createScene(canvas) {
     renderer.render(scene, camera);
   }
 
-  function clearOffset(fov) {
+  function clearOffset(fov, near = FLIGHT_CAMERA_NEAR, far = FLIGHT_CAMERA_FAR) {
     if (camera.view?.enabled) camera.clearViewOffset();
-    if (camera.fov !== fov) {
+    if (camera.fov !== fov || camera.near !== near || camera.far !== far) {
       camera.fov = fov;
+      camera.near = near;
+      camera.far = far;
       camera.updateProjectionMatrix();
     }
   }
 
-  function resetFlight() {
+  function resetFlight(replayOpeningOrientation) {
     schoolGuide.visible = schoolHeading.visible = false;
-    trail.reset();
+    exhaustTrails.reset();
+    cameraSubject = undefined;
     viewMode = '';
     activeResult = null;
     lastForward.set(0, 0, 0);
+    if (replayOpeningOrientation) {
+      wideChaseOffset.copy(FORWARD).applyQuaternion(replayOpeningOrientation);
+      wideChaseOffset.y = 0;
+      if (wideChaseOffset.lengthSq() < 1e-6) wideChaseOffset.copy(FORWARD);
+      wideChaseOffset.normalize().multiplyScalar(-WIDE_CHASE_DISTANCE).addScaledVector(UP, WIDE_CHASE_HEIGHT);
+      wideChaseAngles.setFromVector3(wideChaseOffset);
+    }
     hideWarships();
     if (playerBattleship) playerBattleship.group.visible = false;
     if (playerInterceptor) {
@@ -2078,9 +2094,18 @@ export function createScene(canvas) {
   function showGarageFleet(fleet, selected) {
     for (const [index, target] of fleet.entries()) {
       if (selected === null ? target.status : index !== selected) continue;
-      if (target.red) {
-        showInterceptors([redPreview], 1, true);
-        addGarageModel(interceptorViews[0].group, interceptorPreviewBounds, index);
+      if (target.team) {
+        const green = target.team === 'green';
+        const views = green ? greenInterceptorViews : interceptorViews;
+        ensureInterceptorViews(views, target.slot + 1, green);
+        const view = views[target.slot];
+        if (selected === null) interceptorPreview.position.fromArray(target.offset);
+        else interceptorPreview.position.set(0, 0, 0);
+        interceptorPreview.previousPosition.copy(interceptorPreview.position);
+        interceptorPreview.direction.set(0, 0, green ? -1 : 1);
+        interceptorPreview.previousDirection.copy(interceptorPreview.direction);
+        view.show(interceptorPreview, 1, true);
+        addGarageModel(view.group, interceptorPreviewBounds, index);
         continue;
       }
       const { ship, warship } = target;
@@ -2161,7 +2186,7 @@ export function createScene(canvas) {
     mineView.show();
     breakupView.show();
     showInterceptors();
-    trail.mesh.visible = false;
+    exhaustTrails.mesh.visible = false;
     impact.group.visible = false;
     impact.breach.visible = false;
     sky.dust.visible = false;
@@ -2223,16 +2248,40 @@ export function createScene(canvas) {
     torpedo.plume.scale.z = boostLevel === 2 ? 3.6 : 2.2;
   }
 
+  function orbitWideChase(yaw, pitch) {
+    wideChaseAngles.theta += yaw;
+    wideChaseAngles.phi = THREE.MathUtils.clamp(wideChaseAngles.phi + pitch, .12, Math.PI - .12);
+    wideChaseOffset.setFromSpherical(wideChaseAngles);
+  }
+
+  function zoomWideChase(scale, arenaRadius) {
+    const verticalHalfAngle = THREE.MathUtils.degToRad(camera.fov / 2);
+    const horizontalHalfAngle = Math.atan(Math.tan(verticalHalfAngle) * camera.aspect);
+    const maxDistance = (2 * arenaRadius + WIDE_CHASE_FRAME_MARGIN) / Math.sin(Math.min(verticalHalfAngle, horizontalHalfAngle));
+    wideChaseAngles.radius = THREE.MathUtils.clamp(wideChaseAngles.radius * scale, WIDE_CHASE_MIN_DISTANCE, maxDistance);
+    wideChaseOffset.setFromSpherical(wideChaseAngles);
+  }
+
   function renderFlight(state, view, dt, alpha, reducedMotion, zoomed) {
     resize();
     const noseView = view === 'nose';
     const bridgeView = view === 'bridge';
-    const fov = noseView || bridgeView ? 66 : 57;
+    const wideChase = view === 'wide-chase';
+    const fov = noseView || bridgeView ? 66 : wideChase ? 64 : 57;
     const zoomFov = 2 * Math.atan(Math.tan(fov * Math.PI / 360) / 2) * 180 / Math.PI;
-    clearOffset(zoomed ? zoomFov : fov);
+    const near = wideChase ? Math.max(FLIGHT_CAMERA_NEAR, wideChaseAngles.radius / 1000) : FLIGHT_CAMERA_NEAR;
+    const far = wideChase ? Math.max(FLIGHT_CAMERA_FAR,
+      wideChaseAngles.radius + 2 * state.mission.boundaryRadius + WIDE_CHASE_FRAME_MARGIN) : FLIGHT_CAMERA_FAR;
+    clearOffset(zoomed ? zoomFov : fov, near, far);
     impact.group.visible = false;
     impact.breach.visible = false;
     const fighter = state.profile.interceptor ? ownInterceptorView() : null;
+    const subject = state.dogfight?.followed ?? state;
+    if (subject !== cameraSubject) {
+      lastForward.set(0, 0, 0);
+      viewMode = '';
+      cameraSubject = subject;
+    }
     torpedo.group.visible = !state.capital && !fighter && !noseView;
     sky.dust.visible = !reducedMotion;
     const blend = THREE.MathUtils.clamp(alpha, 0, 1);
@@ -2255,9 +2304,10 @@ export function createScene(canvas) {
       guideStripe.visible = schoolHeading.visible;
     }
     const elapsed = Math.min(.05, dt);
-    showWarships(state, blend, reducedMotion, null, zoomed);
-    pose.lerpVectors(state.previousPosition, state.position, blend);
-    orientation.slerpQuaternions(state.previousOrientation, state.orientation, blend);
+    exhaustTrails.begin(state.time);
+    showWarships(state, blend, reducedMotion, null, zoomed, exhaustTrails);
+    pose.lerpVectors(subject.previousPosition, subject.position, blend);
+    orientation.slerpQuaternions(subject.previousOrientation, subject.orientation, blend);
     const own = state.capital ? ownBattleshipView() : null;
     if (own) {
       battleshipSight(pose, orientation, state.capital.sight, bridgePosition, bridgeForward, bridgeUp);
@@ -2268,7 +2318,7 @@ export function createScene(canvas) {
       own.showDamage(100 * (1 - state.integrity / state.maxIntegrity));
       own.showModuleDamage(state.capital);
       own.showDefense(state.capital);
-      own.showDrive(state.capital.scout, reducedMotion);
+      own.showDrive(state.capital.scout, reducedMotion, exhaustTrails);
     }
     forward.copy(FORWARD).applyQuaternion(orientation);
     localUp.copy(UP).applyQuaternion(orientation);
@@ -2300,6 +2350,10 @@ export function createScene(canvas) {
     } else if (noseView) {
       camera.position.copy(pose).addScaledVector(forward, fighter ? 9 : 2.3);
       aim.copy(camera.position).add(forward);
+    } else if (wideChase) {
+      camera.up.copy(UP);
+      camera.position.copy(pose).add(wideChaseOffset);
+      aim.copy(pose);
     } else {
       if (state.capital?.sight.lower) camera.up.negate();
       desiredOffset.copy(camera.up).multiplyScalar(state.capital ? 420 : fighter ? 11 : 8.2)
@@ -2328,17 +2382,22 @@ export function createScene(canvas) {
     }
 
     if (fighter) {
-      fighter.group.visible = !noseView;
-      fighter.group.position.copy(pose);
-      fighter.group.quaternion.copy(orientation);
-      if (!noseView) fighter.showDrive(state, reducedMotion);
-      fighter.beam.show(state.weapon.beam, noseView, camera.up, 7);
+      const ownInFight = !state.dogfight || state.dogfight.green.includes(state);
+      const ownNose = subject === state && noseView;
+      fighter.group.visible = ownInFight && !ownNose;
+      fighter.group.position.lerpVectors(state.previousPosition, state.position, blend);
+      fighter.group.quaternion.slerpQuaternions(state.previousOrientation, state.orientation, blend);
+      fighter.showDrive(ownInFight ? state : null, reducedMotion, exhaustTrails);
+      fighter.beam.show(ownInFight ? state.weapon.beam : null, ownNose, camera.up, 7);
     } else {
       torpedo.group.position.copy(pose);
       torpedo.group.quaternion.copy(orientation);
       showCraft(state.profile, state.boostLevel);
       beamView.show(state.weapon?.beam, noseView, camera.up);
-      if (!noseView) torpedo.updateRcs(state.rcsLevels, state.weapon?.recoil);
+      if (!own) {
+        torpedo.updateRcs(state.rcsLevels, state.weapon?.recoil, reducedMotion, exhaustTrails, state);
+        exhaustTrails.sample(state, torpedo.plume, EXHAUST_TRAIL.torpedoDrive);
+      }
     }
     showShipBeams(state);
     combat.show(state, camera, blend, undefined, reducedMotion);
@@ -2346,10 +2405,10 @@ export function createScene(canvas) {
     smokeView.show(state.smoke, camera, blend);
     mineView.show(state.mines, state.time, blend, reducedMotion);
     breakupView.show(state.breakups, state.time, camera, reducedMotion);
-    effectPoint.copy(pose).addScaledVector(forward, -torpedo.plume.position.z);
-    const trailVisible = !state.capital && !fighter && trail.update(effectPoint, state.time, torpedo.exhaust.color, state.boosting);
-    trail.mesh.visible = trailVisible && !noseView;
-    showInterceptors(state.interceptors, blend, reducedMotion);
+    const hiddenOwner = noseView ? subject : bridgeView ? state.capital?.scout : null;
+    showInterceptors(state.interceptors, blend, reducedMotion, undefined, exhaustTrails,
+      state.dogfight?.green.filter((member) => member !== state), noseView ? subject : null);
+    exhaustTrails.end(reducedMotion, hiddenOwner);
     render();
   }
 
@@ -2358,8 +2417,8 @@ export function createScene(canvas) {
     schoolGuide.visible = schoolHeading.visible = false;
     const result = state.result;
     if (!result) return;
-    if (state.duelOpponent) {
-      renderDuelDebrief(state, timeSince, reducedMotion);
+    if (state.dogfight) {
+      renderDogfightDebrief(state, timeSince, reducedMotion);
       return;
     }
     if (playerBattleship) playerBattleship.group.visible = false;
@@ -2403,7 +2462,7 @@ export function createScene(canvas) {
     }
     const beamShooter = result.kind === 'interceptor-beam' && timeSince < .45 ? interceptor : null;
     showInterceptors(intercepted ? state.interceptors : result.suppressedInterceptors, 1, reducedMotion, beamShooter);
-    trail.mesh.visible = false;
+    exhaustTrails.mesh.visible = false;
     sky.dust.visible = !reducedMotion;
     impact.group.visible = !fuelExhausted && !destroyed && result.kind !== 'escaped' && !result.smokeCloud && !mineDeployment;
     pose.copy(result.point);
@@ -2483,40 +2542,37 @@ export function createScene(canvas) {
     render();
   }
 
-  function renderDuelDebrief(state, timeSince, reducedMotion) {
-    const { result, duelOpponent } = state;
+  function renderDogfightDebrief(state, timeSince, reducedMotion) {
+    const { result, dogfight } = state;
     hideWarships();
     debrisView.show(state.debris);
     clearOffset(52);
     viewMode = 'debrief';
     const own = ownInterceptorView();
-    own.group.visible = state.integrity > 0;
+    own.group.visible = dogfight.green.includes(state);
     own.group.position.copy(state.position);
     own.group.quaternion.copy(state.orientation);
     own.showDrive(null);
     own.beam.show(null);
-    showInterceptors(state.interceptors, 1, reducedMotion, result.kind === 'interceptor-beam' && timeSince < .24 ? duelOpponent : null);
-    trail.mesh.visible = false;
+    showInterceptors(state.interceptors, 1, reducedMotion, timeSince < .24 ? undefined : null, undefined,
+      dogfight.green.filter((member) => member !== state));
+    exhaustTrails.mesh.visible = false;
     sky.dust.visible = !reducedMotion;
     aim.copy(result.point);
-    cameraRelative.crossVectors(UP, duelOpponent.direction);
+    forward.copy(FORWARD).applyQuaternion(result.impactOrientation);
+    cameraRelative.crossVectors(UP, forward);
     if (cameraRelative.lengthSq() < .05) cameraRelative.set(1, 0, 0);
-    cameraRelative.addScaledVector(duelOpponent.direction, .7).addScaledVector(UP, .36).normalize();
-    if (result.wreck) {
-      scratch.subVectors(aim, result.wreck.position);
-      if (scratch.lengthSq() > .05) cameraRelative.copy(scratch).normalize();
-    }
+    cameraRelative.addScaledVector(forward, .7).addScaledVector(UP, .36).normalize();
     camera.position.copy(aim).addScaledVector(cameraRelative, 64);
     camera.up.copy(UP);
     if (Math.abs(cameraRelative.y) > .95) camera.up.set(0, 0, 1);
     camera.lookAt(aim);
-    const impactVisible = result.kind !== 'boundary' && result.kind !== 'recalled';
-    impact.group.visible = impactVisible;
+    impact.group.visible = true;
     impact.breach.visible = false;
     impact.group.position.copy(result.point).addScaledVector(cameraRelative, .66);
     impact.group.quaternion.copy(camera.quaternion);
     impact.group.scale.setScalar(.56);
-    impact.update(timeSince, result.success ? CORAL : 0x75ffa9, reducedMotion, impactVisible, 0);
+    impact.update(timeSince, result.success ? CORAL : 0x75ffa9, reducedMotion, true, 0);
     combat.show(state, camera, 1, timeSince, reducedMotion);
     render();
   }
@@ -2530,5 +2586,6 @@ export function createScene(canvas) {
   }
 
   resize();
-  return { resize, renderGarage, pickGarageShip, renderFlight, renderDebrief, project, cameraPosition: camera.position, resetFlight };
+  return { resize, renderGarage, pickGarageShip, renderFlight, renderDebrief, project, cameraPosition: camera.position,
+    resetFlight, orbitWideChase, zoomWideChase };
 }

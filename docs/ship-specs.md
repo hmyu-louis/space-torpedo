@@ -82,13 +82,15 @@ Uses the Battleship hull, mounts, and shield. Mouse aim and **F** fire one heavy
 | Wing | Starting count | Stations | Engagement behavior |
 | --- | ---: | --- | --- |
 | Blue guards | 18 | Distributed at 1,000 u around the Carrier | Patrol at 108 u/s. The pursuit gate is 1,450 u from the home ship while patrolling, with an 1,800 u leash. Guards can intercept projectiles and mines. |
-| Red screen | 18 | Six groups of three at 3,000 u, one each at bow, stern, port, starboard, dorsal, and ventral | One group engages the player at a time. Each stays in its assigned 1,800–4,200 u sector after deployment. Handoffs use a 200 u buffer, and contact memory lasts up to 6 s. |
+| Red screen | 18 | Six groups of three at bow, stern, port, starboard, dorsal, and ventral | Each group shares a 2,400 u radius guard sphere centered 2,400 u from the Carrier. Up to three groups engage at once, with a 200 u handoff buffer. Fighters can fire outside their sphere at targets within beam range. Contact memory lasts up to 6 s. |
 
 Each fighter has 2 integrity. Each attacks with a 2,000 u beam measured from the fighter. The [interceptor weapon stats](weapon-specs.md#projectile-interception) cover beam timings, caps, and cooldowns.
 
 ## Playable Green Interceptor
 
 Select Green Interceptor in the garage. It shares the red and blue fighters’ 2 integrity, 10 u collision radius, 460 u/s top speed, 234°/s turn rate, and 2,000 u pulse beam. It uses the usual six-axis flight controls, with a two-second straight-line boost from rest to top speed and no fuel timer. **Space** locks the nose direction and fires the pulse after 0.1 s. The same emitter automatically aims at and intercepts threatening rounds while it is idle and ready.
+
+Collision assist uses the RCS to brake and slide away from predicted impacts with wreckage, fighters, and ships. It can pause boost when the engine is pointed into an obstacle. The pilot controls the nose throughout the maneuver. Press **X** or use the HUD toggle to turn the assist on or off. The game saves the setting between launches.
 
 ## Training targets
 
